@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Plazas Docentes CV</string>
+    <string name="notification_channel_plazas">Nuevas plazas docentes</string>
+    <string name="notification_channel_plazas_desc">Avisos cuando se detecta una publicación nueva con plazas de tus especialidades.</string>
+    <string name="notification_channel_monitor">Monitorización en curso</string>
+    <string name="notification_channel_monitor_desc">Notificación persistente discreta mientras la app comprueba la web oficial los lunes y miércoles.</string>
+    <string name="notification_channel_error">Avisos de incidencias</string>
+    <string name="notification_channel_error_desc">Alertas cuando la monitorización detecta errores persistentes o cambios en la web oficial.</string>
+</resources>

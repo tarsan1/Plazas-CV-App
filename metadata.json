@@ -1,0 +1,6 @@
+{
+  "name": "Plazas Docentes CV",
+  "description": "Monitorización, extracción de PDFs oficiales, alertas, mapa offline e histórico local de plazas docentes de la Generalitat Valenciana.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

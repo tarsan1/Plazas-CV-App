@@ -1,0 +1,277 @@
+package com.example.ui.components
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.EditLocationAlt
+import androidx.compose.material.icons.outlined.LocationOn
+import androidx.compose.material.icons.outlined.Map
+import androidx.compose.material.icons.outlined.Notes
+import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.School
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.example.data.db.CentroEntity
+import com.example.data.db.PlazaConCentro
+import com.example.data.holidays.MadridTime
+import com.example.data.model.ColegioSummary
+import com.example.data.model.SpecialtyGroup
+import com.example.ui.theme.BadgeSustitucion
+import com.example.ui.theme.BadgeVacante
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun ColegioHistorySheet(
+    colegio: ColegioSummary,
+    plazas: List<PlazaConCentro>,
+    centroEntity: CentroEntity?,
+    onDismiss: () -> Unit,
+    onOpenMap: (CentroEntity) -> Unit,
+    onEditLocation: (CentroEntity) -> Unit,
+    onOpenPdfForConv: (Long) -> Unit
+) {
+    val sortedPlazas = plazas.sortedWith(
+        compareByDescending<PlazaConCentro> { it.plaza.fechaAdjudicacion }
+            .thenBy { it.plaza.especialidadCodigo }
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(Icons.Outlined.School, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text(
+                    text = "Código ${colegio.codigo}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                if (colegio.geoSource != "PENDIENTE") {
+                    StatusPill(label = colegio.geoSource.replace("_", " "), color = BadgeVacante)
+                } else {
+                    StatusPill(label = "Sin coords", color = BadgeSustitucion)
+                }
+            }
+
+            Text(
+                text = colegio.nombre.ifBlank { colegio.codigo },
+                style = MaterialTheme.typography.headlineSmall
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    Icons.Outlined.LocationOn,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = buildString {
+                        append(colegio.localidad)
+                        if (colegio.pedania.isNotBlank()) append(" (${colegio.pedania})")
+                        append(" · ").append(colegio.provincia)
+                        if (!colegio.barrioValencia.isNullOrBlank()) {
+                            append(" · ").append(colegio.barrioValencia)
+                            if (!colegio.distritoValencia.isNullOrBlank()) {
+                                append(" (${colegio.distritoValencia})")
+                            }
+                        }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                StatusPill(label = "${colegio.totalOfertadas} ofertadas", color = MaterialTheme.colorScheme.primary)
+                StatusPill(label = "${colegio.vacantes} vacantes", color = BadgeVacante)
+                StatusPill(label = "${colegio.sustitucionesDeterminadas} sust. det.", color = BadgeSustitucion)
+                StatusPill(label = "${colegio.sustitucionesIndeterminadas} sust. indet.", color = Color(0xFFA8325D))
+            }
+
+            val effCentro = centroEntity ?: CentroEntity(
+                codigo = colegio.codigo,
+                nombre = colegio.nombre,
+                localidad = colegio.localidad,
+                pedania = colegio.pedania,
+                provincia = colegio.provincia,
+                latitud = colegio.latitud,
+                longitud = colegio.longitud,
+                barrioValencia = colegio.barrioValencia,
+                distritoValencia = colegio.distritoValencia,
+                geoSource = colegio.geoSource
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (effCentro.latitud != null && effCentro.longitud != null) {
+                    FilledTonalButton(
+                        onClick = { onOpenMap(effCentro) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Outlined.Map, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Ver en mapa")
+                    }
+                }
+                OutlinedButton(
+                    onClick = { onEditLocation(effCentro) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                ) {
+                    Icon(Icons.Outlined.EditLocationAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Ubicación")
+                }
+            }
+
+            HorizontalDivider()
+            Text(
+                text = "Historial de plazas ofertadas (${sortedPlazas.size})",
+                style = MaterialTheme.typography.titleMedium
+            )
+
+            sortedPlazas.forEach { item ->
+                val p = item.plaza
+                val horasLabel = if (p.horasInferidaCompleta) {
+                    "23 h (completa)"
+                } else {
+                    "${String.format(Locale.forLanguageTag("es-ES"), "%.1f", p.horas).removeSuffix(",0")} h/sem"
+                }
+                Card(
+                    shape = MaterialTheme.shapes.medium,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = MadridTime.formatDisplayDate(p.fechaAdjudicacion),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "Lloc ${p.lloc}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            StatusPill(
+                                label = "${SpecialtyGroup.fromNameOrDefault(p.especialidadGrupo).shortLabel} (${p.especialidadCodigo})",
+                                color = specialtyColor(p.especialidadGrupo)
+                            )
+                            StatusPill(
+                                label = p.tipoPlaza,
+                                color = tipoColor(p.tipoPlaza, p.esSustitucionConfirmada)
+                            )
+                            StatusPill(
+                                label = horasLabel,
+                                color = MaterialTheme.colorScheme.tertiary
+                            )
+                            if (p.reqLing.isNotBlank()) {
+                                StatusPill(label = p.reqLing, color = MaterialTheme.colorScheme.secondary)
+                            }
+                            if (p.itinerante) {
+                                StatusPill(label = "Itinerante", color = BadgeSustitucion)
+                            }
+                        }
+                        if (p.observaciones.isNotBlank()) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Notes,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = p.observaciones,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            OutlinedButton(
+                                onClick = { onOpenPdfForConv(p.convocatoriaId) },
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("PDF pág. ${p.pdfPage}")
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}

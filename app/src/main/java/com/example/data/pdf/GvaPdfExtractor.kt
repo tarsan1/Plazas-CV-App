@@ -1,0 +1,769 @@
+package com.example.data.pdf
+
+import android.content.Context
+import com.example.data.db.EspecialidadEquivalenciaEntity
+import com.example.data.holidays.MadridTime
+import com.example.data.model.ItineranteCentro
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import com.tom_roush.pdfbox.text.TextPosition
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.InputStream
+import java.security.MessageDigest
+import java.util.Locale
+import kotlin.math.abs
+
+data class ExtractedPlaza(
+    val especialidadGrupo: String,
+    val especialidadCodigo: String,
+    val especialidadNombre: String,
+    val cuerpo: String,
+    val provincia: String,
+    val localidad: String,
+    val pedania: String,
+    val centroCodigo: String,
+    val centroNombre: String,
+    val lloc: String,
+    val horasRaw: String,
+    val horas: Double,
+    val horasInferidaCompleta: Boolean,
+    val reqLing: String,
+    val itinerante: Boolean,
+    val itineranteCentros: List<ItineranteCentro>,
+    val observaciones: String,
+    val tipoPlaza: String,
+    val esSustitucionConfirmada: Boolean,
+    val pdfPage: Int,
+    val pdfRowNumber: Int,
+    val fechaAdjudicacion: String,
+    val dedupKey: String
+) {
+    fun itineranteJson(): String {
+        if (itineranteCentros.isEmpty()) return "[]"
+        val arr = JSONArray()
+        itineranteCentros.forEach { c ->
+            arr.put(
+                JSONObject().apply {
+                    put("codigo", c.codigo)
+                    put("nombre", c.nombre)
+                    put("localidad", c.localidad)
+                    put("horas", c.horas)
+                    put("especialidad", c.especialidad)
+                }
+            )
+        }
+        return arr.toString()
+    }
+}
+
+sealed class PdfExtractionResult {
+    data class Success(
+        val fechaAdjudicacion: String,
+        val fechaDocumento: String,
+        val titulo: String,
+        val pageCount: Int,
+        val totalRowsDetected: Int,
+        val nonTargetSpecialtyCodesSeen: Set<String>,
+        val targetPlazas: List<ExtractedPlaza>,
+        val warnings: List<String>,
+        val sha256: String
+    ) : PdfExtractionResult()
+
+    data class Failure(
+        val message: String,
+        val isImageOnlyOrNoText: Boolean = false,
+        val isEncrypted: Boolean = false
+    ) : PdfExtractionResult()
+}
+
+private data class GlyphChunk(
+    val xRatio: Float,
+    val yPt: Float,
+    val text: String
+)
+
+private data class RawLine(
+    val yPt: Float,
+    val chunks: List<GlyphChunk>
+)
+
+class GvaPdfExtractor(private val context: Context? = null) {
+
+    init {
+        ensurePdfBoxInitialized(context)
+    }
+
+    fun extractFromFile(
+        file: File,
+        equivalences: List<EspecialidadEquivalenciaEntity>
+    ): PdfExtractionResult {
+        if (!file.exists() || file.length() == 0L) {
+            return PdfExtractionResult.Failure("El archivo PDF está vacío o no existe.")
+        }
+        val sha = sha256(file)
+        return try {
+            file.inputStream().use { input ->
+                extractFromStream(input, equivalences, sha)
+            }
+        } catch (e: Exception) {
+            PdfExtractionResult.Failure("No se pudo leer el PDF: ${e.message ?: "error desconocido"}")
+        }
+    }
+
+    fun extractFromBytes(
+        bytes: ByteArray,
+        equivalences: List<EspecialidadEquivalenciaEntity>
+    ): PdfExtractionResult {
+        if (bytes.isEmpty()) {
+            return PdfExtractionResult.Failure("El archivo PDF descargado está vacío.")
+        }
+        val sha = sha256(bytes)
+        return extractFromStream(bytes.inputStream(), equivalences, sha)
+    }
+
+    fun extractFromStream(
+        inputStream: InputStream,
+        equivalences: List<EspecialidadEquivalenciaEntity>,
+        precomputedSha256: String? = null
+    ): PdfExtractionResult {
+        ensurePdfBoxInitialized(context)
+
+        val allowed = com.example.data.db.SpecialtyDefaults.ALLOWED_CODES
+        val enabledMap = equivalences
+            .filter { it.enabled && it.codigo.trim().uppercase(Locale.ROOT) in allowed }
+            .associateBy { it.codigo.trim().uppercase(Locale.ROOT) }
+        val knownDisabledCodes = equivalences
+            .filter { !it.enabled || it.codigo.trim().uppercase(Locale.ROOT) !in allowed }
+            .map { it.codigo.trim().uppercase(Locale.ROOT) }
+            .toSet()
+
+        val document: PDDocument = try {
+            PDDocument.load(inputStream)
+        } catch (e: Exception) {
+            return PdfExtractionResult.Failure(
+                "El PDF está dañado o no es válido (${e.message ?: e.javaClass.simpleName})."
+            )
+        }
+
+        document.use { doc ->
+            if (doc.isEncrypted) {
+                return PdfExtractionResult.Failure(
+                    "El PDF está protegido con contraseña y no puede leerse.",
+                    isEncrypted = true
+                )
+            }
+
+            val pageCount = doc.numberOfPages
+            if (pageCount <= 0) {
+                return PdfExtractionResult.Failure("El PDF no contiene páginas.")
+            }
+
+            var detectedAdjDate = ""
+            var detectedDocDate = ""
+            var currentCuerpo = ""
+            var currentSpecCode = ""
+            var currentSpecName = ""
+            var currentProvincia = ""
+            var totalRowsDetected = 0
+            var totalCharsExtracted = 0
+            val nonTargetCodes = linkedSetOf<String>()
+            val warnings = mutableListOf<String>()
+
+            val extractedPlazas = mutableListOf<ExtractedPlaza>()
+            val duplicateCounter = mutableMapOf<String, Int>()
+            var lastActivePlazaIndex = -1
+            var pendingItinerantes = mutableListOf<ItineranteCentro>()
+            var pendingObs = StringBuilder()
+
+            fun flushActiveExtras() {
+                if (lastActivePlazaIndex >= 0 && lastActivePlazaIndex < extractedPlazas.size) {
+                    val prev = extractedPlazas[lastActivePlazaIndex]
+                    val mergedObs = buildString {
+                        if (prev.observaciones.isNotBlank()) append(prev.observaciones)
+                        val extra = pendingObs.toString().trim()
+                        if (extra.isNotBlank()) {
+                            if (isNotEmpty()) append(" ")
+                            append(extra)
+                        }
+                    }.replace(Regex("""\s+"""), " ").trim()
+
+                    val mergedItis = if (pendingItinerantes.isNotEmpty()) {
+                        prev.itineranteCentros + pendingItinerantes
+                    } else {
+                        prev.itineranteCentros
+                    }
+
+                    if (mergedObs != prev.observaciones || mergedItis.size != prev.itineranteCentros.size) {
+                        extractedPlazas[lastActivePlazaIndex] = prev.copy(
+                            observaciones = mergedObs,
+                            itineranteCentros = mergedItis,
+                            itinerante = prev.itinerante || mergedItis.isNotEmpty()
+                        )
+                    }
+                }
+                pendingObs = StringBuilder()
+                pendingItinerantes = mutableListOf()
+            }
+
+            val pageCollector = object : PDFTextStripper() {
+                var pageLines = mutableListOf<RawLine>()
+                private var currentY = Float.NaN
+                private var currentPageWidth = 841.9f
+                private val currentChunks = mutableListOf<GlyphChunk>()
+
+                init {
+                    sortByPosition = true
+                }
+
+                override fun startPage(page: PDPage?) {
+                    super.startPage(page)
+                    pageLines = mutableListOf()
+                    currentChunks.clear()
+                    currentY = Float.NaN
+                    val w = page?.cropBox?.width ?: page?.mediaBox?.width ?: 841.9f
+                    currentPageWidth = if (w > 1f) w else 841.9f
+                }
+
+                override fun writeString(text: String?, textPositions: MutableList<TextPosition>?) {
+                    if (textPositions.isNullOrEmpty()) return
+                    var chunkText = StringBuilder()
+                    var chunkStartX = -1f
+                    var lastEndX = -1f
+                    var chunkY = 0f
+
+                    fun commitChunk() {
+                        val s = chunkText.toString().trim()
+                        if (s.isNotEmpty() && chunkStartX >= 0f) {
+                            val ratio = (chunkStartX / currentPageWidth).coerceIn(0f, 1f)
+                            currentChunks.add(GlyphChunk(ratio, chunkY, s))
+                        }
+                        chunkText = StringBuilder()
+                        chunkStartX = -1f
+                        lastEndX = -1f
+                    }
+
+                    for (tp in textPositions) {
+                        val ch = tp.unicode ?: continue
+                        val x = tp.xDirAdj
+                        val y = tp.yDirAdj
+                        val w = tp.widthDirAdj
+
+                        if (!currentY.isNaN() && abs(y - currentY) > 2.6f) {
+                            commitChunk()
+                            if (currentChunks.isNotEmpty()) {
+                                pageLines.add(RawLine(currentY, currentChunks.toList()))
+                                currentChunks.clear()
+                            }
+                        }
+                        if (currentY.isNaN() || abs(y - currentY) > 2.6f) {
+                            currentY = y
+                        }
+
+                        val ratio = (x / currentPageWidth).coerceIn(0f, 1f)
+                        val prevRatio = if (lastEndX >= 0f) (lastEndX / currentPageWidth) else ratio
+                        val crossedColBoundary = crossedColumn(prevRatio, ratio)
+                        val gap = if (lastEndX >= 0f) x - lastEndX else 0f
+
+                        if (chunkStartX >= 0f && (gap > 3.2f || crossedColBoundary)) {
+                            commitChunk()
+                        } else if (chunkStartX >= 0f && gap > 1.15f && !chunkText.endsWith(" ") && !ch.startsWith(" ")) {
+                            chunkText.append(' ')
+                        }
+
+                        if (chunkStartX < 0f) {
+                            chunkStartX = x
+                            chunkY = y
+                        }
+                        chunkText.append(ch)
+                        lastEndX = x + w
+                    }
+                    commitChunk()
+                }
+
+                override fun endPage(page: PDPage?) {
+                    if (currentChunks.isNotEmpty()) {
+                        pageLines.add(RawLine(currentY, currentChunks.toList()))
+                        currentChunks.clear()
+                    }
+                    super.endPage(page)
+                }
+            }
+
+            for (pageNum in 1..pageCount) {
+                pageCollector.startPage = pageNum
+                pageCollector.endPage = pageNum
+                try {
+                    pageCollector.getText(doc)
+                } catch (e: Exception) {
+                    warnings.add("Error leyendo página $pageNum: ${e.message}")
+                    continue
+                }
+
+                val mergedLines = mergeByY(pageCollector.pageLines)
+
+                for (line in mergedLines) {
+                    val fullText = line.chunks.joinToString(" ") { it.text }.replace(Regex("""\s+"""), " ").trim()
+                    if (fullText.isEmpty()) continue
+                    totalCharsExtracted += fullText.length
+
+                    if (PAGE_FOOTER_REGEX.matches(fullText)) continue
+                    if (fullText.contains("Avgda.Campanar", ignoreCase = true)) continue
+
+                    if (detectedAdjDate.isEmpty()) {
+                        ADJ_DATE_REGEX.find(fullText)?.let { m ->
+                            MadridTime.parseSpanishDateToIso(m.groupValues[1])?.let { detectedAdjDate = it }
+                        }
+                    }
+
+                    if (detectedDocDate.isEmpty() && fullText.matches(DOC_DATE_ONLY_REGEX)) {
+                        MadridTime.parseSpanishDateToIso(fullText)?.let { detectedDocDate = it }
+                        continue
+                    }
+                    if (fullText.contains("ADJUDICACI", ignoreCase = true) && detectedDocDate.isEmpty()) {
+                        DATE_ANY_REGEX.findAll(fullText).lastOrNull()?.let { m ->
+                            val iso = MadridTime.parseSpanishDateToIso(m.value)
+                            if (iso != null && iso != detectedAdjDate) detectedDocDate = iso
+                        }
+                        continue
+                    }
+
+                    if (fullText.startsWith("CUERPO/COS", ignoreCase = true)) {
+                        flushActiveExtras()
+                        lastActivePlazaIndex = -1
+                        val valText = fullText.substringAfter(":", "").trim()
+                        if (valText.isNotEmpty()) currentCuerpo = valText
+                        continue
+                    }
+
+                    if (fullText.startsWith("ESPECIALIDAD/ESPECIALITAT", ignoreCase = true)) {
+                        flushActiveExtras()
+                        lastActivePlazaIndex = -1
+                        val valText = fullText.substringAfter(":", "").trim()
+                        val m = SPEC_REGEX.find(valText)
+                        if (m != null) {
+                            currentSpecCode = m.groupValues[1].trim().uppercase(Locale.ROOT)
+                            currentSpecName = m.groupValues[2].trim()
+                            if (!enabledMap.containsKey(currentSpecCode) && !knownDisabledCodes.contains(currentSpecCode)) {
+                                nonTargetCodes.add(currentSpecCode)
+                            }
+                        } else if (valText.isNotEmpty()) {
+                            currentSpecCode = valText.take(6).trim().uppercase(Locale.ROOT)
+                            currentSpecName = valText
+                        }
+                        continue
+                    }
+
+                    if (fullText.startsWith("PROVINCIA/PROVINCIA", ignoreCase = true)) {
+                        flushActiveExtras()
+                        lastActivePlazaIndex = -1
+                        val valText = fullText.substringAfter(":", "").trim()
+                        if (valText.isNotEmpty()) currentProvincia = normalizeProvincia(valText)
+                        continue
+                    }
+
+                    if (fullText.contains("LOCALIDAD / LOCALITAT", ignoreCase = true) ||
+                        (fullText.contains("LLOC") && fullText.contains("TIPUS/TIPO"))
+                    ) {
+                        continue
+                    }
+
+                    val itiMatch = ITINERANTE_SUBROW_REGEX.find(fullText)
+                    if (itiMatch != null) {
+                        if (lastActivePlazaIndex >= 0) {
+                            val sub = parseItineranteSubRow(line.chunks, fullText)
+                            if (sub != null) pendingItinerantes.add(sub)
+                        }
+                        continue
+                    }
+
+                    val bIndex = StringBuilder()
+                    val bCentro = StringBuilder()
+                    val bLloc = StringBuilder()
+                    val bHoras = StringBuilder()
+                    val bReq = StringBuilder()
+                    val bIti = StringBuilder()
+                    val bObs = StringBuilder()
+                    val bTipo = StringBuilder()
+
+                    for (chunk in line.chunks) {
+                        val r = chunk.xRatio
+                        val target = when {
+                            r < COL_CENTRO_START -> bIndex
+                            r < COL_LLOC_START -> bCentro
+                            r < COL_HORES_START -> bLloc
+                            r < COL_REQ_START -> bHoras
+                            r < COL_ITI_START -> bReq
+                            r < COL_OBS_START -> bIti
+                            r < COL_TIPO_START -> bObs
+                            else -> bTipo
+                        }
+                        if (target.isNotEmpty()) target.append(' ')
+                        target.append(chunk.text)
+                    }
+
+                    val rowNumStr = bIndex.toString().trim()
+                    val centroRaw = bCentro.toString().trim()
+                    val llocStr = bLloc.toString().trim()
+                    val horasStr = bHoras.toString().trim()
+                    val reqStr = bReq.toString().trim()
+                    val itiStr = bIti.toString().trim()
+                    val obsStr = bObs.toString().trim()
+                    val tipoStr = bTipo.toString().trim()
+
+                    val (cleanCentro, resolvedLloc) = extractCentroAndLloc(centroRaw, llocStr)
+
+                    val isMainRow = ROW_NUM_REGEX.matches(rowNumStr) && LLOC_REGEX.matches(resolvedLloc)
+                    if (isMainRow) {
+                        flushActiveExtras()
+                        totalRowsDetected++
+
+                        val eq = enabledMap[currentSpecCode]
+                        if (eq == null) {
+                            lastActivePlazaIndex = -1
+                            if (currentSpecCode.isNotEmpty()) nonTargetCodes.add(currentSpecCode)
+                            continue
+                        }
+
+                        val (localidad, pedania, centroCodigo, centroNombre) = parseCentroField(cleanCentro)
+                        val parsedHoras = parseHoras(horasStr)
+                        val horasInferida = parsedHoras == null
+                        val horasValor = parsedHoras ?: 23.0
+                        val isIti = itiStr.equals("SI", ignoreCase = true) || itiStr.equals("SÍ", ignoreCase = true)
+                        val normalizedTipo = normalizeTipo(tipoStr)
+                        val esSust = isSustitucionConfirmada(normalizedTipo)
+                        val rowNum = rowNumStr.toIntOrNull() ?: totalRowsDetected
+                        val effectiveDate = detectedAdjDate.ifBlank { detectedDocDate.ifBlank { MadridTime.todayIso() } }
+
+                        val baseKey = listOf(
+                            effectiveDate,
+                            eq.grupo,
+                            currentSpecCode,
+                            centroCodigo.ifBlank { centroNombre },
+                            resolvedLloc,
+                            if (horasInferida) "FULL23" else String.format(Locale.ROOT, "%.2f", horasValor),
+                            reqStr.uppercase(Locale.ROOT),
+                            normalizedTipo
+                        ).joinToString("|")
+                        val occ = (duplicateCounter[baseKey] ?: 0) + 1
+                        duplicateCounter[baseKey] = occ
+                        val uniqueDedupKey = if (occ == 1) baseKey else "$baseKey#$occ"
+
+                        extractedPlazas.add(
+                            ExtractedPlaza(
+                                especialidadGrupo = eq.grupo,
+                                especialidadCodigo = currentSpecCode,
+                                especialidadNombre = currentSpecName.ifBlank { eq.nombreOficial },
+                                cuerpo = currentCuerpo.ifBlank { eq.cuerpoEsperado },
+                                provincia = currentProvincia.ifBlank { inferProvinciaFromCentroCode(centroCodigo) },
+                                localidad = localidad,
+                                pedania = pedania,
+                                centroCodigo = centroCodigo,
+                                centroNombre = centroNombre,
+                                lloc = resolvedLloc,
+                                horasRaw = horasStr,
+                                horas = horasValor,
+                                horasInferidaCompleta = horasInferida,
+                                reqLing = reqStr.trim(),
+                                itinerante = isIti,
+                                itineranteCentros = emptyList(),
+                                observaciones = obsStr.trim(),
+                                tipoPlaza = normalizedTipo,
+                                esSustitucionConfirmada = esSust,
+                                pdfPage = pageNum,
+                                pdfRowNumber = rowNum,
+                                fechaAdjudicacion = effectiveDate,
+                                dedupKey = uniqueDedupKey
+                            )
+                        )
+                        lastActivePlazaIndex = extractedPlazas.lastIndex
+                    } else if (lastActivePlazaIndex >= 0) {
+                        val obsContinuation = buildString {
+                            if (obsStr.isNotBlank()) append(obsStr)
+                            else if (cleanCentro.isBlank() && resolvedLloc.isBlank() && tipoStr.isBlank()) {
+                                append(fullText)
+                            }
+                        }.trim()
+                        if (obsContinuation.isNotEmpty() && !obsContinuation.equals("NO", ignoreCase = true)) {
+                            if (pendingObs.isNotEmpty()) pendingObs.append(' ')
+                            pendingObs.append(obsContinuation)
+                        }
+                    }
+                }
+            }
+
+            flushActiveExtras()
+
+            if (totalCharsExtracted < 50) {
+                return PdfExtractionResult.Failure(
+                    "El PDF no contiene texto extraíble (posiblemente es un documento escaneado como imagen).",
+                    isImageOnlyOrNoText = true
+                )
+            }
+
+            val finalAdjDate = detectedAdjDate.ifBlank { detectedDocDate.ifBlank { MadridTime.todayIso() } }
+            val finalDocDate = detectedDocDate.ifBlank { finalAdjDate }
+            val title = "Adjudicación continua ${MadridTime.formatDisplayDate(finalAdjDate)}"
+
+            if (totalRowsDetected == 0) {
+                warnings.add("No se detectaron filas de tabla con el formato habitual de la GVA.")
+            }
+
+            return PdfExtractionResult.Success(
+                fechaAdjudicacion = finalAdjDate,
+                fechaDocumento = finalDocDate,
+                titulo = title,
+                pageCount = pageCount,
+                totalRowsDetected = totalRowsDetected,
+                nonTargetSpecialtyCodesSeen = nonTargetCodes,
+                targetPlazas = extractedPlazas,
+                warnings = warnings,
+                sha256 = precomputedSha256 ?: ""
+            )
+        }
+    }
+
+    private fun mergeByY(lines: List<RawLine>): List<RawLine> {
+        if (lines.isEmpty()) return emptyList()
+        val sorted = lines.sortedBy { it.yPt }
+        val result = mutableListOf<RawLine>()
+        var currentY = sorted.first().yPt
+        val bucket = mutableListOf<GlyphChunk>()
+
+        for (line in sorted) {
+            if (abs(line.yPt - currentY) <= 2.6f) {
+                bucket.addAll(line.chunks)
+            } else {
+                result.add(RawLine(currentY, bucket.sortedBy { it.xRatio }))
+                bucket.clear()
+                currentY = line.yPt
+                bucket.addAll(line.chunks)
+            }
+        }
+        if (bucket.isNotEmpty()) {
+            result.add(RawLine(currentY, bucket.sortedBy { it.xRatio }))
+        }
+        return result
+    }
+
+    private fun crossedColumn(prevRatio: Float, curRatio: Float): Boolean {
+        val boundaries = floatArrayOf(
+            COL_CENTRO_START,
+            COL_LLOC_START,
+            COL_HORES_START,
+            COL_REQ_START,
+            COL_ITI_START,
+            COL_OBS_START,
+            COL_TIPO_START
+        )
+        for (b in boundaries) {
+            if (prevRatio < b - 0.002f && curRatio >= b - 0.002f) return true
+        }
+        return false
+    }
+
+    internal fun extractCentroAndLloc(centroRaw: String, llocRaw: String): Pair<String, String> {
+        val cleanCentro = centroRaw.trim()
+        val cleanLloc = llocRaw.trim()
+        if (LLOC_REGEX.matches(cleanLloc)) {
+            return cleanCentro to cleanLloc
+        }
+        // Recover 6-digit LLOC even when clipped trailing letters from a long center name touch it without whitespace
+        val gluedLloc = Regex("""^(.*?)(\d{6})$""").find(cleanLloc)
+        if (gluedLloc != null) {
+            val strayPrefix = gluedLloc.groupValues[1]
+            val llocDigits = gluedLloc.groupValues[2]
+            val restoredCentro = if (strayPrefix.isBlank()) {
+                cleanCentro
+            } else {
+                if (strayPrefix.first().isWhitespace()) "$cleanCentro ${strayPrefix.trim()}" else "$cleanCentro$strayPrefix".trim()
+            }
+            return restoredCentro to llocDigits
+        }
+        if (cleanLloc.isEmpty()) {
+            val tailMatch = Regex("""^(.*?)(\d{6})$""").find(cleanCentro)
+            if (tailMatch != null) {
+                return tailMatch.groupValues[1].trim() to tailMatch.groupValues[2]
+            }
+        }
+        val anyLloc = Regex("""(?<!\d)(\d{6})(?!\d)""").find(cleanLloc)
+        if (anyLloc != null) {
+            val prefix = cleanLloc.substring(0, anyLloc.range.first).trim()
+            val restoredCentro = if (prefix.isEmpty()) cleanCentro else "$cleanCentro $prefix"
+            return restoredCentro.trim() to anyLloc.groupValues[1]
+        }
+        return cleanCentro to cleanLloc
+    }
+
+    private data class ParsedCentro(
+        val localidad: String,
+        val pedania: String,
+        val codigo: String,
+        val nombre: String
+    )
+
+    private fun parseCentroField(raw: String): ParsedCentro {
+        val clean = raw.replace(Regex("""\s+"""), " ").trim()
+        val m = CENTRO_FIELD_REGEX.find(clean)
+        if (m != null) {
+            val locPart = m.groupValues[1].trim()
+            val code = m.groupValues[2].trim()
+            val nombre = m.groupValues[3].trim()
+            val (loc, pedania) = if (locPart.contains(" - ")) {
+                val idx = locPart.indexOf(" - ")
+                locPart.substring(0, idx).trim() to locPart.substring(idx + 3).trim()
+            } else {
+                locPart to ""
+            }
+            return ParsedCentro(loc, pedania, code, nombre)
+        }
+        return ParsedCentro(clean, "", "", clean)
+    }
+
+    private fun parseItineranteSubRow(chunks: List<GlyphChunk>, fullText: String): ItineranteCentro? {
+        val m = ITINERANTE_SUBROW_REGEX.find(fullText) ?: return null
+        val codigo = m.groupValues[1]
+        val rest = m.groupValues[2].trim()
+
+        val horasMatch = HORAS_SUBROW_REGEX.find(rest)
+        val horas = horasMatch?.groupValues?.get(1)?.trim().orEmpty()
+        val beforeHoras = if (horasMatch != null) rest.substring(0, horasMatch.range.first).trim() else rest
+        val especialidad = if (horasMatch != null) rest.substring(horasMatch.range.last + 1).trim() else ""
+
+        val locMatch = Regex("""^(.+?)\s*\(([^)]+)\)\s*$""").find(beforeHoras)
+        val nombre = locMatch?.groupValues?.get(1)?.trim() ?: beforeHoras.trim()
+        val localidad = locMatch?.groupValues?.get(2)?.trim().orEmpty()
+
+        val resolvedEsp = especialidad.ifBlank {
+            chunks.filter { it.xRatio >= COL_OBS_START }.joinToString(" ") { it.text }
+                .replace(HORAS_SUBROW_REGEX, "").trim()
+        }
+
+        return ItineranteCentro(
+            codigo = codigo,
+            nombre = nombre,
+            localidad = localidad,
+            horas = horas,
+            especialidad = resolvedEsp
+        )
+    }
+
+    private fun parseHoras(raw: String): Double? {
+        val clean = raw.trim().replace(",", ".")
+        if (clean.isEmpty()) return null
+        val m = Regex("""(\d+(?:\.\d+)?)""").find(clean) ?: return null
+        val v = m.groupValues[1].toDoubleOrNull() ?: return null
+        return if (v in 0.5..40.0) v else null
+    }
+
+    private fun normalizeProvincia(raw: String): String {
+        val lower = raw.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("alacant") || lower.contains("alicante") -> "Alacant"
+            lower.contains("castell") -> "Castelló"
+            lower.contains("val") -> "València"
+            else -> raw.trim()
+        }
+    }
+
+    private fun inferProvinciaFromCentroCode(codigo: String): String = when {
+        codigo.startsWith("03") -> "Alacant"
+        codigo.startsWith("12") -> "Castelló"
+        codigo.startsWith("46") -> "València"
+        else -> ""
+    }
+
+    internal fun normalizeTipo(raw: String): String {
+        val clean = raw.replace(Regex("""\s+"""), " ").trim().uppercase(Locale.ROOT)
+        return when {
+            clean.isEmpty() -> "SIN ESPECIFICAR"
+            clean.contains("VACANT") -> com.example.data.model.PlazaTypes.VACANTE
+            clean.contains("INDETERMINAD") -> com.example.data.model.PlazaTypes.SUSTITUCION_INDETERMINADA
+            clean.contains("DETERMINAD") -> com.example.data.model.PlazaTypes.SUSTITUCION_DETERMINADA
+            clean.contains("SUSTITU") || clean.contains("SUBSTITU") -> clean
+            else -> clean
+        }
+    }
+
+    private fun isSustitucionConfirmada(normalizedTipo: String): Boolean {
+        return normalizedTipo.contains("SUSTITU") || normalizedTipo.contains("SUBSTITU")
+    }
+
+    companion object {
+        const val COL_CENTRO_START = 0.049f
+        const val COL_LLOC_START = 0.343f
+        const val COL_HORES_START = 0.385f
+        const val COL_REQ_START = 0.419f
+        const val COL_ITI_START = 0.535f
+        const val COL_OBS_START = 0.578f
+        const val COL_TIPO_START = 0.726f
+
+        private val ROW_NUM_REGEX = Regex("""^\d{1,5}$""")
+        private val LLOC_REGEX = Regex("""^\d{6}$""")
+        private val SPEC_REGEX = Regex("""^([0-9A-Z]+)\s*-\s*(.+)$""")
+        private val CENTRO_FIELD_REGEX = Regex("""^(.+?)\s*-\s*(\d{8})\s*-\s*(.+)$""")
+        private val ADJ_DATE_REGEX = Regex("""D[ÍI]A\s+(\d{1,2}/\d{1,2}/\d{4})""", RegexOption.IGNORE_CASE)
+        private val DOC_DATE_ONLY_REGEX = Regex("""^\d{1,2}/\d{1,2}/\d{4}$""")
+        private val DATE_ANY_REGEX = Regex("""\d{1,2}/\d{1,2}/\d{4}""")
+        private val PAGE_FOOTER_REGEX = Regex("""^P[àa]g\.?\s+\d+\s+de\s+\d+$""", RegexOption.IGNORE_CASE)
+        private val ITINERANTE_SUBROW_REGEX = Regex("""^(\d{8})\s*:\s*(.+)$""")
+        private val HORAS_SUBROW_REGEX = Regex("""(\d+[.,]\d+\s*hores)""", RegexOption.IGNORE_CASE)
+
+        @Volatile
+        private var pdfBoxInitialized = false
+
+        fun ensurePdfBoxInitialized(context: Context?) {
+            if (pdfBoxInitialized || context == null) return
+            synchronized(this) {
+                if (!pdfBoxInitialized) {
+                    try {
+                        PDFBoxResourceLoader.init(context.applicationContext)
+                        pdfBoxInitialized = true
+                    } catch (_: Throwable) {
+                        // Safe no-op fallback in JVM unit tests
+                    }
+                }
+            }
+        }
+
+        fun sha256(bytes: ByteArray): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            return md.digest(bytes).joinToString("") { "%02x".format(it) }
+        }
+
+        fun sha256(file: File): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buf = ByteArray(8192)
+                var read = input.read(buf)
+                while (read > 0) {
+                    md.update(buf, 0, read)
+                    read = input.read(buf)
+                }
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        fun parseItineranteJson(json: String): List<ItineranteCentro> {
+            if (json.isBlank() || json == "[]") return emptyList()
+            return try {
+                val arr = JSONArray(json)
+                (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    ItineranteCentro(
+                        codigo = o.optString("codigo"),
+                        nombre = o.optString("nombre"),
+                        localidad = o.optString("localidad"),
+                        horas = o.optString("horas"),
+                        especialidad = o.optString("especialidad")
+                    )
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
+}

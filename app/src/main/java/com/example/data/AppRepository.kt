@@ -1,0 +1,502 @@
+package com.example.data
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import com.example.data.backup.BackupManager
+import com.example.data.db.AppDatabase
+import com.example.data.db.CentroEntity
+import com.example.data.db.CheckLogEntity
+import com.example.data.db.ConvocatoriaEntity
+import com.example.data.db.EspecialidadEquivalenciaEntity
+import com.example.data.db.FestivoEntity
+import com.example.data.db.PlazaConCentro
+import com.example.data.db.PlazaEntity
+import com.example.data.geo.CentrosCatalogSync
+import com.example.data.geo.GeoSyncResult
+import com.example.data.holidays.HolidayManager
+import com.example.data.holidays.MadridTime
+import com.example.data.network.GvaScraper
+import com.example.data.network.ScrapeDiscoveryResult
+import com.example.data.notifications.NotificationHelper
+import com.example.data.pdf.GvaPdfExtractor
+import com.example.data.pdf.PdfExtractionResult
+import com.example.data.prefs.PreferencesRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+
+sealed class SyncCheckOutcome {
+    data class NewPublication(val convocatoria: ConvocatoriaEntity, val addedPlazas: Int) : SyncCheckOutcome()
+    data class UpdatedPublication(val convocatoria: ConvocatoriaEntity, val added: Int, val modified: Int, val removed: Int) : SyncCheckOutcome()
+    data class NoChanges(val message: String) : SyncCheckOutcome()
+    data class Skipped(val reason: String) : SyncCheckOutcome()
+    data class Error(val message: String) : SyncCheckOutcome()
+}
+
+class AppRepository(
+    private val context: Context,
+    val database: AppDatabase,
+    val prefs: PreferencesRepository,
+    val holidayManager: HolidayManager,
+    val scraper: GvaScraper,
+    val pdfExtractor: GvaPdfExtractor,
+    val geoSync: CentrosCatalogSync,
+    val notificationHelper: NotificationHelper,
+    val backupManager: BackupManager
+) {
+    private val pdfArchiveDir: File
+        get() = File(context.filesDir, "pdfs").apply { mkdirs() }
+
+    private var consecutiveErrors = 0
+
+    suspend fun checkOfficialWebsite(
+        trigger: String,
+        bypassSchedule: Boolean = false
+    ): SyncCheckOutcome = withContext(Dispatchers.IO) {
+        val start = System.currentTimeMillis()
+        val settings = prefs.getCurrent()
+
+        if (!bypassSchedule) {
+            if (!settings.monitoringEnabled) {
+                logCheck(trigger, "FUERA_DE_HORARIO", null, null, "Monitorización desactivada.", start)
+                return@withContext SyncCheckOutcome.Skipped("Monitorización automática desactivada.")
+            }
+            val window = holidayManager.evaluateWindow(
+                epochMillis = start,
+                startHour = settings.activeStartHour,
+                startMinute = settings.activeStartMinute,
+                endHour = settings.activeEndHour,
+                endMinute = settings.activeEndMinute,
+                activeDays = settings.activeDays
+            )
+            if (!window.inWindow) {
+                val resCode = if (window.isHoliday) "FESTIVO" else "FUERA_DE_HORARIO"
+                logCheck(trigger, resCode, null, null, window.reason, start)
+                return@withContext SyncCheckOutcome.Skipped(window.reason)
+            }
+        }
+
+        if (!isNetworkAvailable(settings.wifiOnly)) {
+            val msg = if (settings.wifiOnly) "Esperando conexión Wi-Fi (opción activada)." else "Sin conexión a Internet."
+            logCheck(trigger, "SIN_RED", null, null, msg, start)
+            return@withContext SyncCheckOutcome.Skipped(msg)
+        }
+
+        val discovery = scraper.discoverOfficialPdfLink()
+        when (discovery) {
+            is ScrapeDiscoveryResult.NotFound -> {
+                logCheck(trigger, "ENLACE_NO_ENCONTRADO", discovery.httpStatus, null, discovery.reason, start)
+                return@withContext SyncCheckOutcome.NoChanges(discovery.reason)
+            }
+            is ScrapeDiscoveryResult.Error -> {
+                consecutiveErrors++
+                logCheck(trigger, "ERROR", discovery.httpStatus, null, discovery.message, start)
+                if (consecutiveErrors >= 3 && settings.notifyOnErrors) {
+                    notificationHelper.notifyPersistentError(discovery.message)
+                }
+                return@withContext SyncCheckOutcome.Error(discovery.message)
+            }
+            is ScrapeDiscoveryResult.Found -> {
+                consecutiveErrors = 0
+                val link = discovery.link
+                val head = scraper.headCheckPdf(link.url)
+                val latest = database.convocatoriaDao().getLatestActive()
+
+                if (latest != null && latest.pdfUrl == link.url) {
+                    val sameEtag = !head.etag.isNullOrBlank() && head.etag == latest.etag
+                    val sameLastMod = !head.lastModified.isNullOrBlank() && head.lastModified == latest.lastModifiedHeader
+                    val sameLen = head.contentLength > 0 && head.contentLength == latest.pdfFileSize
+                    if (sameEtag || (sameLastMod && sameLen)) {
+                        logCheck(trigger, "SIN_CAMBIOS", discovery.httpStatus, link.url, "Sin cambios respecto a ${MadridTime.formatDisplayDate(latest.fechaAdjudicacion)}.", start)
+                        return@withContext SyncCheckOutcome.NoChanges("Sin publicaciones nuevas (última: ${MadridTime.formatDisplayDate(latest.fechaAdjudicacion)}).")
+                    }
+                }
+
+                val tempFile = File(context.cacheDir, "download_${System.currentTimeMillis()}.pdf")
+                val dl = scraper.downloadPdfToTemp(link.url, tempFile)
+                if (!dl.success || dl.file == null) {
+                    val err = dl.errorMessage ?: "Fallo al descargar el PDF."
+                    logCheck(trigger, "ERROR", dl.httpStatus, link.url, err, start)
+                    return@withContext SyncCheckOutcome.Error(err)
+                }
+
+                val sha = GvaPdfExtractor.sha256(dl.file)
+                val existingBySha = database.convocatoriaDao().getBySha256(sha)
+                if (existingBySha != null) {
+                    dl.file.delete()
+                    val msg = "PDF ya archivado (${MadridTime.formatDisplayDate(existingBySha.fechaAdjudicacion)})."
+                    logCheck(trigger, "SIN_CAMBIOS", dl.httpStatus, link.url, msg, start)
+                    return@withContext SyncCheckOutcome.NoChanges(msg)
+                }
+
+                val outcome = ingestLocalPdfFile(
+                    sourceFile = dl.file,
+                    sourceType = if (trigger == "MANUAL") "WEB_MANUAL" else "WEB_AUTO",
+                    pdfUrl = link.url,
+                    etag = dl.etag ?: head.etag,
+                    lastModified = dl.lastModified ?: head.lastModified,
+                    trigger = trigger,
+                    startMillis = start,
+                    httpStatus = dl.httpStatus
+                )
+                dl.file.delete()
+                outcome
+            }
+        }
+    }
+
+    suspend fun importPdfFromUri(uri: Uri): SyncCheckOutcome = withContext(Dispatchers.IO) {
+        val start = System.currentTimeMillis()
+        val tempFile = File(context.cacheDir, "import_${System.currentTimeMillis()}.pdf")
+        return@withContext try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    input.copyTo(output)
+                }
+            } ?: return@withContext SyncCheckOutcome.Error("No se pudo abrir el archivo PDF seleccionado.")
+
+            val sha = GvaPdfExtractor.sha256(tempFile)
+            val existing = database.convocatoriaDao().getBySha256(sha)
+            if (existing != null) {
+                tempFile.delete()
+                return@withContext SyncCheckOutcome.NoChanges(
+                    "Este PDF ya estaba importado (${MadridTime.formatDisplayDate(existing.fechaAdjudicacion)})."
+                )
+            }
+
+            val outcome = ingestLocalPdfFile(
+                sourceFile = tempFile,
+                sourceType = "IMPORT_LOCAL",
+                pdfUrl = "",
+                etag = null,
+                lastModified = null,
+                trigger = "IMPORT",
+                startMillis = start,
+                httpStatus = null
+            )
+            tempFile.delete()
+            outcome
+        } catch (e: Exception) {
+            tempFile.delete()
+            SyncCheckOutcome.Error("Error importando PDF: ${e.message ?: "error desconocido"}")
+        }
+    }
+
+    private suspend fun ingestLocalPdfFile(
+        sourceFile: File,
+        sourceType: String,
+        pdfUrl: String,
+        etag: String?,
+        lastModified: String?,
+        trigger: String,
+        startMillis: Long,
+        httpStatus: Int?
+    ): SyncCheckOutcome {
+        val equivalences = database.especialidadDao().getAll()
+        val result = pdfExtractor.extractFromFile(sourceFile, equivalences)
+        if (result is PdfExtractionResult.Failure) {
+            logCheck(trigger, "ERROR", httpStatus, pdfUrl.ifBlank { null }, result.message, startMillis)
+            return SyncCheckOutcome.Error(result.message)
+        }
+        val ok = result as PdfExtractionResult.Success
+        val archiveFile = File(pdfArchiveDir, "${ok.fechaAdjudicacion}_${ok.sha256.take(10)}.pdf")
+        sourceFile.copyTo(archiveFile, overwrite = true)
+
+        val previousVersions = database.convocatoriaDao().getByFecha(ok.fechaAdjudicacion)
+        val versionNumber = (previousVersions.maxOfOrNull { it.versionNumber } ?: 0) + 1
+        val isUpdateVersion = previousVersions.isNotEmpty()
+        val previousPlazas = if (isUpdateVersion) {
+            val prevActive = previousVersions.firstOrNull { it.isActiveVersion } ?: previousVersions.first()
+            database.plazaDao().getByConvocatoria(prevActive.id)
+        } else emptyList()
+
+        val prevByLloc = previousPlazas.associateBy { "${it.especialidadCodigo}|${it.centroCodigo}|${it.lloc}" }
+        val newKeys = ok.targetPlazas.map { "${it.especialidadCodigo}|${it.centroCodigo}|${it.lloc}" }.toSet()
+
+        var addedCount = 0
+        var modifiedCount = 0
+        val removedCount = if (isUpdateVersion) prevByLloc.keys.count { it !in newKeys } else 0
+
+        val convEntity = ConvocatoriaEntity(
+            fechaAdjudicacion = ok.fechaAdjudicacion,
+            fechaDocumento = ok.fechaDocumento,
+            titulo = ok.titulo,
+            pdfUrl = pdfUrl,
+            pdfSha256 = ok.sha256,
+            pdfLocalPath = archiveFile.absolutePath,
+            pdfFileSize = archiveFile.length(),
+            pdfPageCount = ok.pageCount,
+            versionNumber = versionNumber,
+            isActiveVersion = true,
+            source = sourceType,
+            detectedAtMillis = startMillis,
+            processedAtMillis = System.currentTimeMillis(),
+            estado = "PROCESADO",
+            totalRowsInPdf = ok.totalRowsDetected,
+            matchingRowsExtracted = ok.targetPlazas.size,
+            etag = etag,
+            lastModifiedHeader = lastModified
+        )
+
+        val convId = database.convocatoriaDao().insert(convEntity)
+        if (isUpdateVersion) {
+            database.convocatoriaDao().markOldVersionsInactive(ok.fechaAdjudicacion, convId)
+            previousVersions.forEach { database.plazaDao().hideByConvocatoria(it.id) }
+        }
+
+        // Insert missing centros cleanly (preserve existing geo data)
+        val newCentros = ok.targetPlazas
+            .filter { it.centroCodigo.isNotBlank() }
+            .distinctBy { it.centroCodigo }
+            .map { p ->
+                CentroEntity(
+                    codigo = p.centroCodigo,
+                    nombre = p.centroNombre,
+                    localidad = p.localidad,
+                    pedania = p.pedania,
+                    provincia = p.provincia
+                )
+            }
+        if (newCentros.isNotEmpty()) {
+            database.centroDao().insertIgnore(newCentros)
+        }
+
+        val plazaEntities = ok.targetPlazas.map { p ->
+            val cmpKey = "${p.especialidadCodigo}|${p.centroCodigo}|${p.lloc}"
+            val prev = prevByLloc[cmpKey]
+            val diffStatus = when {
+                !isUpdateVersion -> "NORMAL"
+                prev == null -> {
+                    addedCount++
+                    "NUEVA"
+                }
+                prev.horas != p.horas || prev.reqLing != p.reqLing || prev.tipoPlaza != p.tipoPlaza || prev.itinerante != p.itinerante -> {
+                    modifiedCount++
+                    "MODIFICADA"
+                }
+                else -> "NORMAL"
+            }
+
+            PlazaEntity(
+                convocatoriaId = convId,
+                dedupKey = p.dedupKey,
+                especialidadGrupo = p.especialidadGrupo,
+                especialidadCodigo = p.especialidadCodigo,
+                especialidadNombre = p.especialidadNombre,
+                cuerpo = p.cuerpo,
+                provincia = p.provincia,
+                localidad = p.localidad,
+                pedania = p.pedania,
+                centroCodigo = p.centroCodigo,
+                centroNombre = p.centroNombre,
+                lloc = p.lloc,
+                horasRaw = p.horasRaw,
+                horas = p.horas,
+                horasInferidaCompleta = p.horasInferidaCompleta,
+                reqLing = p.reqLing,
+                itinerante = p.itinerante,
+                itineranteDetalleJson = p.itineranteJson(),
+                observaciones = p.observaciones,
+                tipoPlaza = p.tipoPlaza,
+                esSustitucionConfirmada = p.esSustitucionConfirmada,
+                pdfPage = p.pdfPage,
+                pdfRowNumber = p.pdfRowNumber,
+                fechaAdjudicacion = p.fechaAdjudicacion,
+                diffStatus = diffStatus,
+                isVisible = true
+            )
+        }
+
+        if (plazaEntities.isNotEmpty()) {
+            plazaEntities.chunked(300).forEach { database.plazaDao().insertAll(it) }
+        }
+
+        val savedConv = convEntity.copy(
+            id = convId,
+            addedCount = if (isUpdateVersion) addedCount else plazaEntities.size,
+            modifiedCount = modifiedCount,
+            removedCount = removedCount
+        )
+        database.convocatoriaDao().update(savedConv)
+
+        // Assign València barrios if GeoJSON cache already exists
+        geoSync.assignBarriosFromCacheIfAvailable()
+
+        // Notify if matching specialties exist
+        val settings = prefs.getCurrent()
+        val countsByGroup = ok.targetPlazas.groupingBy { it.especialidadGrupo }.eachCount()
+        if (sourceType != "IMPORT_LOCAL" && (!isUpdateVersion || settings.notifyOnUpdatedVersion)) {
+            notificationHelper.notifyNewPlazasIfNotSent(
+                convocatoriaId = convId,
+                pdfSha256 = ok.sha256,
+                fechaAdjudicacion = ok.fechaAdjudicacion,
+                specialtyCounts = countsByGroup,
+                notifiedSpecialties = settings.notifiedSpecialties,
+                isUpdateVersion = isUpdateVersion,
+                silent = settings.silentMode
+            )
+        }
+
+        val logKind = if (isUpdateVersion) "ACTUALIZACION_PDF" else "NUEVA_PUBLICACION"
+        val logMsg = if (isUpdateVersion) {
+            "Versión v$versionNumber (${MadridTime.formatDisplayDate(ok.fechaAdjudicacion)}): +$addedCount nuevas, $modifiedCount modificadas, $removedCount retiradas."
+        } else {
+            "Guardadas ${plazaEntities.size} plazas de ${ok.totalRowsDetected} filas (${MadridTime.formatDisplayDate(ok.fechaAdjudicacion)})."
+        }
+        logCheck(trigger, logKind, httpStatus, pdfUrl.ifBlank { null }, logMsg, startMillis)
+
+        return if (isUpdateVersion) {
+            SyncCheckOutcome.UpdatedPublication(savedConv, addedCount, modifiedCount, removedCount)
+        } else {
+            SyncCheckOutcome.NewPublication(savedConv, plazaEntities.size)
+        }
+    }
+
+    suspend fun reprocessConvocatoriaFromLocalPdf(convocatoriaId: Long): SyncCheckOutcome = withContext(Dispatchers.IO) {
+        val conv = database.convocatoriaDao().getById(convocatoriaId)
+            ?: return@withContext SyncCheckOutcome.Error("Convocatoria no encontrada.")
+        val file = File(conv.pdfLocalPath)
+        if (!file.exists()) {
+            return@withContext SyncCheckOutcome.Error("El archivo PDF archivado no existe en el dispositivo.")
+        }
+        val equivalences = database.especialidadDao().getAll()
+        val result = pdfExtractor.extractFromFile(file, equivalences)
+        if (result is PdfExtractionResult.Failure) {
+            return@withContext SyncCheckOutcome.Error(result.message)
+        }
+        val ok = result as PdfExtractionResult.Success
+        database.plazaDao().deleteByConvocatoria(conv.id)
+        val entities = ok.targetPlazas.map { p ->
+            PlazaEntity(
+                convocatoriaId = conv.id,
+                dedupKey = p.dedupKey,
+                especialidadGrupo = p.especialidadGrupo,
+                especialidadCodigo = p.especialidadCodigo,
+                especialidadNombre = p.especialidadNombre,
+                cuerpo = p.cuerpo,
+                provincia = p.provincia,
+                localidad = p.localidad,
+                pedania = p.pedania,
+                centroCodigo = p.centroCodigo,
+                centroNombre = p.centroNombre,
+                lloc = p.lloc,
+                horasRaw = p.horasRaw,
+                horas = p.horas,
+                horasInferidaCompleta = p.horasInferidaCompleta,
+                reqLing = p.reqLing,
+                itinerante = p.itinerante,
+                itineranteDetalleJson = p.itineranteJson(),
+                observaciones = p.observaciones,
+                tipoPlaza = p.tipoPlaza,
+                esSustitucionConfirmada = p.esSustitucionConfirmada,
+                pdfPage = p.pdfPage,
+                pdfRowNumber = p.pdfRowNumber,
+                fechaAdjudicacion = p.fechaAdjudicacion
+            )
+        }
+        if (entities.isNotEmpty()) {
+            entities.chunked(300).forEach { database.plazaDao().insertAll(it) }
+        }
+        val updated = conv.copy(
+            totalRowsInPdf = ok.totalRowsDetected,
+            matchingRowsExtracted = entities.size,
+            processedAtMillis = System.currentTimeMillis()
+        )
+        database.convocatoriaDao().update(updated)
+        SyncCheckOutcome.NewPublication(updated, entities.size)
+    }
+
+    suspend fun syncGeoCatalogs(
+        onProgress: ((String) -> Unit)? = null
+    ): Pair<GeoSyncResult, GeoSyncResult> = withContext(Dispatchers.IO) {
+        onProgress?.invoke("Descargando barrios de València…")
+        val barriosRes = geoSync.syncValenciaBarriosGeoJson()
+        val centrosRes = geoSync.syncGvaCentrosCatalog(onProgress)
+        centrosRes to barriosRes
+    }
+
+    suspend fun updateCentroManualGeo(
+        codigo: String,
+        lat: Double?,
+        lon: Double?,
+        barrio: String?,
+        distrito: String?
+    ) = withContext(Dispatchers.IO) {
+        val current = database.centroDao().getByCodigo(codigo) ?: return@withContext
+        database.centroDao().upsert(
+            current.copy(
+                latitud = lat ?: current.latitud,
+                longitud = lon ?: current.longitud,
+                geoSource = if (lat != null && lon != null) "MANUAL" else current.geoSource,
+                geoLockedByUser = if (lat != null && lon != null) true else current.geoLockedByUser,
+                barrioValencia = barrio?.trim()?.ifBlank { null },
+                distritoValencia = distrito?.trim()?.ifBlank { null },
+                barrioSource = if (!barrio.isNullOrBlank()) "MANUAL" else current.barrioSource,
+                updatedAtMillis = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun updateEspecialidad(item: EspecialidadEquivalenciaEntity) = withContext(Dispatchers.IO) {
+        database.especialidadDao().upsertAll(listOf(item))
+    }
+
+    suspend fun upsertFestivo(item: FestivoEntity) = withContext(Dispatchers.IO) {
+        database.festivoDao().upsert(item)
+    }
+
+    suspend fun deleteFestivo(fecha: String) = withContext(Dispatchers.IO) {
+        database.festivoDao().deleteByFecha(fecha)
+    }
+
+    suspend fun exportCsvToCache(items: List<PlazaConCentro>): File = withContext(Dispatchers.IO) {
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val file = File(dir, "plazas_docentes_cv_${MadridTime.todayIso()}.csv")
+        file.writeText(backupManager.exportCsv(items), Charsets.UTF_8)
+        file
+    }
+
+    suspend fun exportBackupJsonToCache(): File = withContext(Dispatchers.IO) {
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val file = File(dir, "backup_plazas_cv_${MadridTime.todayIso()}.json")
+        file.writeText(backupManager.exportBackupJson(), Charsets.UTF_8)
+        file
+    }
+
+    private suspend fun logCheck(
+        trigger: String,
+        result: String,
+        httpStatus: Int?,
+        detectedUrl: String?,
+        message: String,
+        startMillis: Long
+    ) {
+        val now = System.currentTimeMillis()
+        database.checkLogDao().insert(
+            CheckLogEntity(
+                timestampMillis = now,
+                trigger = trigger,
+                result = result,
+                httpStatus = httpStatus,
+                detectedUrl = detectedUrl,
+                message = message,
+                durationMs = (now - startMillis).coerceAtLeast(0L)
+            )
+        )
+        // Prune logs older than 30 days
+        database.checkLogDao().pruneOlderThan(now - 30L * 24L * 3600L * 1000L)
+    }
+
+    private fun isNetworkAvailable(requireWifi: Boolean): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        return if (requireWifi) {
+            hasInternet && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        } else hasInternet
+    }
+}

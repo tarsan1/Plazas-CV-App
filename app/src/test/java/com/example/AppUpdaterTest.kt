@@ -31,7 +31,7 @@ class AppUpdaterTest {
         val defaultEp = AppUpdater.resolveCheckEndpoint(AppUpdater.DEFAULT_UPDATE_SOURCE)
         assertTrue(defaultEp is CheckEndpoint.GitHubRelease)
         assertEquals(
-            "https://api.github.com/repos/tarsan1/Plazas-CV/releases/latest",
+            "https://api.github.com/repos/tarsan1/Plazas-CV-App/releases/latest",
             (defaultEp as CheckEndpoint.GitHubRelease).apiUrl
         )
 

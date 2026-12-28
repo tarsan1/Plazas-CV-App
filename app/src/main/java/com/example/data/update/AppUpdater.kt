@@ -75,7 +75,7 @@ sealed interface UpdateUiState {
 
 object AppUpdater {
 
-    const val DEFAULT_UPDATE_SOURCE = "tarsan1/Plazas-CV"
+    const val DEFAULT_UPDATE_SOURCE = "tarsan1/Plazas-CV-App"
 
     private val repoSlugRegex = Regex("""^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$""")
     private val versionSegmentRegex = Regex("""\d+""")

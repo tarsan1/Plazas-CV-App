@@ -188,6 +188,70 @@ def init_firestore_client(service_account_info: dict[str, Any], database_id: str
         )
 
 
+def resolve_target_destinations(
+    db: Any,
+    raw_uid: str,
+    raw_email: str,
+    public_collection: str,
+) -> list[tuple[Any, str, str]]:
+    """
+    Returns [(collection_ref, owner_uid, dest_label), ...].
+    When FIREBASE_TARGET_UID is omitted, automatically discovers UID(s) from
+    FIREBASE_TARGET_EMAIL, Firebase Auth, or existing Firestore users/ documents
+    so GitHub Actions populates users/<uid>/convocatorias without manual UID lookup.
+    """
+    explicit_uids = [u.strip() for u in raw_uid.split(",") if u.strip()]
+    if explicit_uids:
+        return [
+            (db.collection("users").document(u).collection("convocatorias"), u, f"users/{u}/convocatorias")
+            for u in dict.fromkeys(explicit_uids)
+        ]
+
+    discovered_uids: list[str] = []
+    if raw_email.strip():
+        try:
+            from firebase_admin import auth as admin_auth
+
+            for em in [e.strip() for e in raw_email.split(",") if e.strip()]:
+                user_rec = admin_auth.get_user_by_email(em)
+                if user_rec.uid:
+                    discovered_uids.append(user_rec.uid)
+        except Exception as exc:
+            print(f"::warning::No se pudo resolver FIREBASE_TARGET_EMAIL ({raw_email}): {exc}")
+
+    if not discovered_uids:
+        try:
+            from firebase_admin import auth as admin_auth
+
+            page = admin_auth.list_users(max_results=20)
+            for u in page.users:
+                if u.uid:
+                    discovered_uids.append(u.uid)
+        except Exception as exc:
+            print(f"::warning::No se pudieron listar usuarios de Firebase Auth: {exc}")
+
+        try:
+            for doc_ref in db.collection("users").list_documents():
+                if doc_ref.id and doc_ref.id != "gva_admin_sync":
+                    discovered_uids.append(doc_ref.id)
+        except Exception as exc:
+            print(f"::warning::No se pudieron listar documentos de users/: {exc}")
+
+    unique_uids = list(dict.fromkeys(discovered_uids))[:10]
+    if unique_uids:
+        print(f"UID(s) detectados automáticamente desde Firebase: {', '.join(unique_uids)}")
+        return [
+            (db.collection("users").document(u).collection("convocatorias"), u, f"users/{u}/convocatorias")
+            for u in unique_uids
+        ]
+
+    print(
+        f"::warning::No se encontró ningún UID en Firebase Auth ni en users/; "
+        f"se usará la colección pública '{public_collection}'."
+    )
+    return [(db.collection(public_collection), "gva_admin_sync", public_collection)]
+
+
 def discover_official_pdf() -> tuple[str, str, str] | None:
     req = urllib.request.Request(
         OFFICIAL_URL,
@@ -1138,21 +1202,14 @@ def main() -> int:
 
     database_id = os.environ.get("FIRESTORE_DATABASE_ID", "").strip() or DEFAULT_DATABASE_ID
     target_uid = os.environ.get("FIREBASE_TARGET_UID", "").strip()
+    target_email = os.environ.get("FIREBASE_TARGET_EMAIL", "").strip()
     target_col_name = os.environ.get("FIRESTORE_TARGET_COLLECTION", "").strip() or DEFAULT_PUBLIC_COLLECTION
     manual_pdf_url = os.environ.get("GVA_PDF_URL", "").strip()
     force_download = os.environ.get("FORCE_DOWNLOAD", "").strip().lower() == "true"
 
     sa_info = load_service_account_dict(sa_raw)
     db = init_firestore_client(sa_info, database_id)
-
-    if target_uid:
-        collection_ref = db.collection("users").document(target_uid).collection("convocatorias")
-        owner_uid = target_uid
-        dest_label = f"users/{target_uid}/convocatorias"
-    else:
-        collection_ref = db.collection(target_col_name)
-        owner_uid = "gva_admin_sync"
-        dest_label = target_col_name
+    destinations = resolve_target_destinations(db, target_uid, target_email, target_col_name)
 
     targets: list[tuple[str, str, bool]] = []
     if manual_pdf_url:
@@ -1188,31 +1245,32 @@ def main() -> int:
     last_url = ""
     written_files: list[str] = []
 
-    for pdf_url, file_name, is_resolucion in targets:
-        wrote, chunk_count, plaza_count, fname = process_single_pdf_target(
-            db=db,
-            collection_ref=collection_ref,
-            owner_uid=owner_uid,
-            dest_label=dest_label,
-            pdf_url=pdf_url,
-            file_name=file_name,
-            is_resolucion=is_resolucion,
-            force_download=force_download,
-            skip_url_cache=bool(manual_pdf_url),
-        )
-        if wrote:
-            any_wrote = True
-            total_chunks += chunk_count
-            total_plazas += plaza_count
-            last_url = pdf_url
-            written_files.append(fname)
+    for collection_ref, owner_uid, dest_label in destinations:
+        for pdf_url, file_name, is_resolucion in targets:
+            wrote, chunk_count, plaza_count, fname = process_single_pdf_target(
+                db=db,
+                collection_ref=collection_ref,
+                owner_uid=owner_uid,
+                dest_label=dest_label,
+                pdf_url=pdf_url,
+                file_name=file_name,
+                is_resolucion=is_resolucion,
+                force_download=force_download,
+                skip_url_cache=bool(manual_pdf_url),
+            )
+            if wrote:
+                any_wrote = True
+                total_chunks += chunk_count
+                total_plazas += plaza_count
+                last_url = pdf_url
+                written_files.append(fname)
 
     set_output("wrote_firestore", "true" if any_wrote else "false")
     set_output("pdf_url", last_url or targets[0][0])
     set_output("file_name", ", ".join(written_files) if written_files else targets[0][1])
     set_output("plaza_count", str(total_plazas))
     set_output("chunk_count", str(total_chunks))
-    set_output("dest_path", dest_label)
+    set_output("dest_path", ", ".join(d[2] for d in destinations))
     return 0
 
 

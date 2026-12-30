@@ -220,8 +220,12 @@ def write_historical_doc(
 
     doc_id = core.doc_id_for_sha(sha256)
     doc_ref = collection_ref.document(doc_id)
-    if doc_ref.get().exists:
-        return "DUPLICATE", 0, f"Ya existe como {doc_id} (duplicado SHA-256)."
+    existing_snap = doc_ref.get()
+    expected_chunks = (len(rows) + HIST_MAX_CHUNK - 1) // HIST_MAX_CHUNK if rows else 0
+    if existing_snap.exists:
+        edata = existing_snap.to_dict() or {}
+        if int(edata.get("chunkCount") or 0) == expected_chunks:
+            return "DUPLICATE", 0, f"Ya existe como {doc_id} (duplicado SHA-256)."
 
     ai = ai_meta or {}
     fecha_adj = (ai.get("fechaAdjudicacion") or entry.get("declaredDate") or "2020-01-01").strip()
@@ -318,6 +322,7 @@ def main() -> int:
 
     database_id = os.environ.get("FIRESTORE_DATABASE_ID", "").strip() or core.DEFAULT_DATABASE_ID
     target_uid = os.environ.get("FIREBASE_TARGET_UID", "").strip()
+    target_email = os.environ.get("FIREBASE_TARGET_EMAIL", "").strip()
     target_col = os.environ.get("FIRESTORE_TARGET_COLLECTION", "").strip() or core.DEFAULT_PUBLIC_COLLECTION
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     gemini_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
@@ -329,12 +334,7 @@ def main() -> int:
 
     sa_info = core.load_service_account_dict(sa_raw)
     db = core.init_firestore_client(sa_info, database_id)
-    if target_uid:
-        collection_ref = db.collection("users").document(target_uid).collection("convocatorias")
-        owner_uid = target_uid
-    else:
-        collection_ref = db.collection(target_col)
-        owner_uid = "gva_admin_sync"
+    destinations = core.resolve_target_destinations(db, target_uid, target_email, target_col)
 
     from pdfminer.high_level import extract_text
 
@@ -474,19 +474,32 @@ def main() -> int:
                     })
                 total_rows = len(rows)
 
-            status, count, msg = write_historical_doc(
-                collection_ref=collection_ref,
-                owner_uid=owner_uid,
-                sha256=sha256,
-                entry=entry,
-                resolved_url=resolved_url,
-                etag=etag,
-                last_mod=last_mod,
-                page_count=page_count,
-                total_rows=total_rows,
-                ai_meta=ai_meta,
-                rows=rows,
-            )
+            any_saved_this_doc = False
+            last_status = "DUPLICATE"
+            last_count = 0
+            last_msg = ""
+            for collection_ref, owner_uid, _dest_label in destinations:
+                status, count, msg = write_historical_doc(
+                    collection_ref=collection_ref,
+                    owner_uid=owner_uid,
+                    sha256=sha256,
+                    entry=entry,
+                    resolved_url=resolved_url,
+                    etag=etag,
+                    last_mod=last_mod,
+                    page_count=page_count,
+                    total_rows=total_rows,
+                    ai_meta=ai_meta,
+                    rows=rows,
+                )
+                last_status, last_count, last_msg = status, count, msg
+                if status == "SAVED":
+                    any_saved_this_doc = True
+
+            if any_saved_this_doc:
+                status, count, msg = "SAVED", last_count, last_msg
+            else:
+                status, count, msg = last_status, last_count, last_msg
             if status == "SAVED":
                 saved += 1
                 car = str((ai_meta or {}).get("caracter") or entry.get("caracter") or "").upper()

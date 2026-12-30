@@ -47,6 +47,7 @@ jobs:
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           FIREBASE_TARGET_UID: ${{ secrets.FIREBASE_TARGET_UID }}
+          FIREBASE_TARGET_EMAIL: ${{ secrets.FIREBASE_TARGET_EMAIL }}
           FIRESTORE_DATABASE_ID: ${{ vars.FIRESTORE_DATABASE_ID || 'ai-studio-android-7a682c60-c9bc-4a06-9529-50549b6416c9' }}
           FIRESTORE_TARGET_COLLECTION: ${{ vars.FIRESTORE_TARGET_COLLECTION || 'convocatorias_publicas' }}
           GVA_PDF_URL: ${{ inputs.pdf_url }}

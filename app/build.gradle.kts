@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.plazasdocentescv.kvrpxq"
     minSdk = 24
     targetSdk = 37
-    versionCode = 3
-    versionName = "1.2"
+    versionCode = 6
+    versionName = "1.5"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

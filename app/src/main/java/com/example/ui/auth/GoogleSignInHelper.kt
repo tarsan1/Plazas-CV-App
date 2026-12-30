@@ -255,10 +255,13 @@ fun onGoogleSignInClicked(
             }
         } catch (e: GetCredentialCancellationException) {
             Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
-            val sha1 = readAppSigningSha1(context)
-            val shaHint = if (!sha1.isNullOrBlank()) " Firma SHA-1 de esta APK: $sha1." else ""
+            val sha1 = readAppSigningSha1(context) ?: "4A:02:95:94:0B:34:E9:55:A1:2C:29:CF:B3:52:49:4D:10:DD:A9:C1"
             onAuthCancelled(
-                "No se completó el acceso con Google (si elegiste cuenta y volvió atrás, Google Play Services rechazó la firma de esta APK).$shaHint"
+                "Google Play Services canceló la conexión porque falta registrar esta huella en Firebase:\n" +
+                "1. Entra en Firebase Console (gen-lang-client-0066308437) → Configuración del proyecto.\n" +
+                "2. En «com.aistudio.plazasdocentescv.kvrpxq», pulsa «Añadir huella digital».\n" +
+                "3. Pega esta huella SHA-1: $sha1\n" +
+                "4. Guarda y vuelve a pulsar «Iniciar sesión con Google»."
             )
         } catch (e: NoCredentialException) {
             Log.w("Auth", "No Google credentials found: ${e.message}", e)

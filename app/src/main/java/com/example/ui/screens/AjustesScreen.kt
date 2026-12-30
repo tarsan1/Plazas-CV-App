@@ -17,7 +17,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.Backup
@@ -27,9 +30,13 @@ import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Restore
+import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.SystemUpdate
+import com.example.ai.getOrGenerateAppCheckDebugToken
+import com.example.ai.setAppCheckDebugToken
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -130,17 +137,39 @@ fun AjustesScreen(
                     )
                     if (!signingSha1.isNullOrBlank()) {
                         Spacer(modifier = Modifier.height(6.dp))
-                        val isExpectedKey = signingSha1.equals("CF:02:D2:09:0D:38:7A:8D:A8:F1:42:D9:27:A5:6E:06:0D:35:E6:3A", ignoreCase = true)
-                        Text(
-                            text = if (isExpectedKey) {
-                                "Firma SHA-1 del APK: $signingSha1 (OK, coincide con Firebase)"
-                            } else {
-                                "Firma SHA-1 del APK: $signingSha1 (AVISO: no coincide con Firebase; compila la v1.4)"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = if (isExpectedKey) MaterialTheme.colorScheme.onSurfaceVariant else errorAccentColor()
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Firma SHA-1 del APK: $signingSha1",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "Añade esta huella en Firebase Console para autorizar Google Sign-In.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("SHA1_FINGERPRINT", signingSha1))
+                                    Toast.makeText(context, "Huella SHA-1 copiada al portapapeles", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.testTag("copy_sha1_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ContentCopy,
+                                    contentDescription = "Copiar huella SHA-1",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                     }
                 } else {
                     Surface(
@@ -310,7 +339,12 @@ fun AjustesScreen(
             }
         }
 
-        // 1b. Historical 2020-2026 AI PDF importer (146 official Maestros URLs)
+        // 1b. Firebase App Check & Gemini AI debug token management
+        item {
+            AppCheckSettingsCard()
+        }
+
+        // 1c. Historical 2020-2026 AI PDF importer (146 official Maestros URLs)
         item {
             HistoricalImportCard(
                 state = historicalImportState,
@@ -686,5 +720,169 @@ private fun ToggleRow(
             onCheckedChange = onCheckedChange,
             modifier = switchModifier
         )
+    }
+}
+
+@Composable
+private fun AppCheckSettingsCard() {
+    val context = LocalContext.current
+    var currentToken by remember { mutableStateOf(getOrGenerateAppCheckDebugToken(context)) }
+    var customTokenInput by remember { mutableStateOf("") }
+
+    SettingsCard("Asistente IA y Firebase App Check") {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                Icons.Outlined.Security,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                "Protección de la IA en dispositivos reales",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            "Firebase App Check protege las consultas a Gemini. Al instalar la aplicación como archivo APK en tu móvil físico, Firebase requiere registrar el token de depuración de este dispositivo en Firebase Console.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    "Token de App Check de este móvil:",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = currentToken,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("APPCHECK_DEBUG_TOKEN", currentToken))
+                            Toast.makeText(context, "Token de App Check copiado al portapapeles", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.testTag("copy_appcheck_token_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentCopy,
+                            contentDescription = "Copiar token de App Check",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+        Button(
+            onClick = {
+                val uri = Uri.parse("https://console.firebase.google.com/project/gen-lang-client-0066308437/appcheck/apps")
+                val intent = Intent(Intent.ACTION_VIEW, uri)
+                context.startActivity(intent)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("open_firebase_appcheck_button")
+        ) {
+            Icon(Icons.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Abrir Firebase Console (App Check)")
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    "Cómo autorizarlo en 1 minuto:",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    "1. Pulsa en el icono de copiar del token de arriba.\n" +
+                    "2. Pulsa en 'Abrir Firebase Console (App Check)' arriba.\n" +
+                    "3. En la lista de apps, busca 'Plazas Docentes CV' (com.aistudio.plazasdocentescv.kvrpxq).\n" +
+                    "4. Pulsa en los 3 puntos (⋮) a la derecha de la fila > 'Administrar tokens de depuración'.\n" +
+                    "5. Pulsa 'Añadir token de depuración', pon un nombre (ej. 'Mi móvil') y pega el token.\n" +
+                    "6. Dale a 'Guardar'. ¡La IA se activará de inmediato sin necesidad de reinstalar la app!",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+        Text(
+            "¿Generaste un token en Firebase Console? Pégalo aquí:",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = customTokenInput,
+                onValueChange = { customTokenInput = it },
+                placeholder = { Text("Pegar UUID de Firebase", style = MaterialTheme.typography.bodySmall) },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            FilledTonalButton(
+                onClick = {
+                    if (customTokenInput.isNotBlank()) {
+                        val ok = setAppCheckDebugToken(context, customTokenInput)
+                        if (ok) {
+                            currentToken = customTokenInput.trim()
+                            customTokenInput = ""
+                            Toast.makeText(context, "Token guardado en el dispositivo", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                enabled = customTokenInput.isNotBlank(),
+                modifier = Modifier.height(48.dp)
+            ) {
+                Text("Guardar")
+            }
+        }
     }
 }

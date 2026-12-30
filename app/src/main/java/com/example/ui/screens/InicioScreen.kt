@@ -1,5 +1,11 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -28,6 +34,11 @@ import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.OpenInNew
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import com.example.ai.getOrGenerateAppCheckDebugToken
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.EventAvailable
 import androidx.compose.material.icons.outlined.EventRepeat
@@ -616,6 +627,7 @@ private fun AiAssistantCard(
     onRunAction: (AssistantAction) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = appCardColors(),
@@ -955,32 +967,99 @@ private fun AiAssistantCard(
                         }
                     }
                     is AiQueryUiState.Error -> {
+                        val isAppCheck = aiState.message.contains("App Check", ignoreCase = true) ||
+                            aiState.message.contains("appcheck", ignoreCase = true) ||
+                            aiState.message.contains("token is invalid", ignoreCase = true)
+
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = errorAccentColor().copy(alpha = 0.14f),
                             border = BorderStroke(1.dp, errorAccentColor().copy(alpha = 0.45f)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.Top,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "No se pudo consultar la IA",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = errorAccentColor(),
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = aiState.message,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (isAppCheck) "Firebase App Check no autorizado en este móvil" else "No se pudo consultar la IA",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = errorAccentColor(),
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = aiState.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                    IconButton(onClick = onDismiss) {
+                                        Icon(Icons.Outlined.Close, contentDescription = "Cerrar aviso")
+                                    }
                                 }
-                                IconButton(onClick = onDismiss) {
-                                    Icon(Icons.Outlined.Close, contentDescription = "Cerrar aviso")
+                                if (isAppCheck) {
+                                    val debugToken = remember(context) { getOrGenerateAppCheckDebugToken(context) }
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    "Token App Check de tu teléfono:",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.secondary
+                                                )
+                                                Text(
+                                                    debugToken,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                    cm?.setPrimaryClip(ClipData.newPlainText("APPCHECK_DEBUG_TOKEN", debugToken))
+                                                    Toast.makeText(context, "Token de App Check copiado al portapapeles", Toast.LENGTH_SHORT).show()
+                                                }
+                                            ) {
+                                                Icon(
+                                                    Icons.Outlined.ContentCopy,
+                                                    contentDescription = "Copiar token",
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        "Pasos para autorizarlo (solo se hace una vez):\n1. Copia el token de arriba pulsando el icono.\n2. Pulsa en Abrir consola de Firebase abajo.\n3. En Plazas Docentes CV, pulsa ⋮ > 'Administrar tokens de depuración', añade este token y dale a Guardar.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    FilledTonalButton(
+                                        onClick = {
+                                            val uri = Uri.parse("https://console.firebase.google.com/project/gen-lang-client-0066308437/appcheck/apps")
+                                            val intent = Intent(Intent.ACTION_VIEW, uri)
+                                            context.startActivity(intent)
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(Icons.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Abrir consola de Firebase (App Check)", style = MaterialTheme.typography.labelMedium)
+                                    }
                                 }
                             }
                         }

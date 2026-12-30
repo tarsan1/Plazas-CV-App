@@ -383,6 +383,8 @@ class PlazaAiAssistant {
         val rawMsg = e.localizedMessage ?: e.message.orEmpty()
         return if (rawMsg.contains("Default FirebaseApp is not initialized", ignoreCase = true)) {
             "Esta APK se compiló sin app/google-services.json (Firebase no está inicializado). Añade app/google-services.json al repositorio de GitHub y vuelve a compilar la APK."
+        } else if (rawMsg.contains("App Check", ignoreCase = true) || rawMsg.contains("appcheck", ignoreCase = true) || rawMsg.contains("token is invalid", ignoreCase = true)) {
+            "Firebase App Check no está autorizado en este dispositivo ($rawMsg). Ve a Ajustes > Asistente IA para ver y copiar el token de tu móvil y registrarlo en Firebase Console."
         } else {
             rawMsg.ifBlank { "Error al consultar la IA." }
         }

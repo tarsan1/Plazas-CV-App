@@ -10,30 +10,12 @@ import kotlinx.coroutines.launch
 
 class WindowAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        val pending = goAsync()
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                MonitoringScheduler.syncSchedule(context)
-            } finally {
-                pending.finish()
-            }
-        }
+        MonitoringScheduler.cancelAll(context)
     }
 }
 
 class BootRecoveryReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        val pending = goAsync()
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                val app = context.applicationContext as? PlazasApp
-                if (app != null) {
-                    app.container.repository.checkOfficialWebsite(trigger = "ALARM", bypassSchedule = false)
-                }
-                MonitoringScheduler.syncSchedule(context)
-            } finally {
-                pending.finish()
-            }
-        }
+        MonitoringScheduler.cancelAll(context)
     }
 }

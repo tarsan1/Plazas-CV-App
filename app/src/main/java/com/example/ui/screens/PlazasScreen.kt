@@ -21,11 +21,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Clear
+import androidx.compose.material.icons.outlined.Directions
 import androidx.compose.material.icons.outlined.DirectionsCar
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Notes
+import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.School
@@ -60,11 +62,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.db.PlazaConCentro
+import com.example.data.geo.ValenciaGeoCatalog
 import com.example.data.holidays.MadridTime
 import com.example.data.model.ColegioSummary
 import com.example.data.model.DateRangePreset
@@ -200,7 +204,7 @@ fun PlazasScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "${state.filteredPlazas.size} de ${state.allPlazas.size} plazas · ${state.filter.sortOrder.label}",
+                    text = "${state.filteredPlazas.size} de ${state.scopedPlazas.size} plazas · ${state.preferences.globalSpecialtyScope.shortLabel} · ${state.filter.sortOrder.label}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -212,9 +216,9 @@ fun PlazasScreen(
             if (state.filteredPlazas.isEmpty()) {
                 EmptyStateBox(
                     icon = Icons.Outlined.School,
-                    title = if (state.allPlazas.isEmpty()) "Aún no hay plazas" else "Sin resultados",
-                    description = if (state.allPlazas.isEmpty()) {
-                        "Comprueba la web oficial desde Inicio o importa un PDF provisional para empezar a filtrar las 4 especialidades (120, 121, 128, 153)."
+                    title = if (state.scopedPlazas.isEmpty()) "Aún no hay plazas" else "Sin resultados",
+                    description = if (state.scopedPlazas.isEmpty()) {
+                        "Comprueba la web oficial desde Inicio o importa un PDF para empezar a filtrar las especialidades (120, 121, 128, 153, 156) o cambia el filtro superior de Inicio."
                     } else {
                         "Prueba a ajustar o limpiar los filtros activos."
                     },
@@ -505,7 +509,25 @@ private fun FiltersSheetContent(
             .distinct()
     }
     val barrios = remember(state.allPlazas) {
-        state.allPlazas.mapNotNull { it.centro?.barrioValencia?.takeIf { b -> b.isNotBlank() } }.distinct().sorted()
+        state.allPlazas.mapNotNull { item ->
+            val loc = item.centro?.localidad ?: item.plaza.localidad
+            val ped = item.centro?.pedania ?: item.plaza.pedania
+            val b = item.centro?.barrioValencia?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            if (!ValenciaGeoCatalog.isValenciaCiudadCenter(loc, ped, b)) return@mapNotNull null
+            if (!ValenciaGeoCatalog.isUrbanBarrio(b, item.centro.distritoValencia.orEmpty())) return@mapNotNull null
+            ValenciaGeoCatalog.canonicalUrbanBarrioLabel(b)
+        }.distinct().sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { ValenciaGeoCatalog.normalizeKey(it) })
+    }
+    val pueblos = remember(state.allPlazas) {
+        state.allPlazas.mapNotNull { item ->
+            val loc = (item.centro?.localidad?.ifBlank { item.plaza.localidad } ?: item.plaza.localidad).trim()
+            val ped = item.centro?.pedania ?: item.plaza.pedania
+            if (loc.isBlank() || ValenciaGeoCatalog.isValenciaCiudadCenter(loc, ped, item.centro?.barrioValencia)) {
+                null
+            } else {
+                loc
+            }
+        }.distinct().sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { ValenciaGeoCatalog.normalizeKey(it) })
     }
 
     Column(
@@ -556,8 +578,23 @@ private fun FiltersSheetContent(
             }
         }
 
-        Text("Provincia", style = MaterialTheme.typography.titleSmall)
+        Text("Provincia o València ciudad", style = MaterialTheme.typography.titleSmall)
+        Text(
+            "«València ciudad» incluye solo centros del casco urbano (sin pueblos de la provincia).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = f.onlyValenciaCiudad,
+                onClick = {
+                    onUpdateFilter { cur ->
+                        cur.copy(onlyValenciaCiudad = !cur.onlyValenciaCiudad)
+                    }
+                },
+                label = { Text("València ciudad") },
+                modifier = Modifier.testTag("plazas_filter_valencia_ciudad")
+            )
             provincias.forEach { prov ->
                 FilterChip(
                     selected = prov in f.provincias,
@@ -567,7 +604,7 @@ private fun FiltersSheetContent(
                             cur.copy(provincias = next)
                         }
                     },
-                    label = { Text(prov) }
+                    label = { Text(if (prov.equals("València", ignoreCase = true)) "València (prov.)" else prov) }
                 )
             }
         }
@@ -614,9 +651,15 @@ private fun FiltersSheetContent(
         }
 
         if (barrios.isNotEmpty()) {
-            Text("Barrios de València", style = MaterialTheme.typography.titleSmall)
+            HorizontalDivider()
+            Text("Barrios de València ciudad (${barrios.size})", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Solo casco urbano · separados de los pueblos",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                barrios.take(18).forEach { barrio ->
+                barrios.forEach { barrio ->
                     FilterChip(
                         selected = barrio in f.barriosValencia,
                         onClick = {
@@ -626,6 +669,30 @@ private fun FiltersSheetContent(
                             }
                         },
                         label = { Text(barrio) }
+                    )
+                }
+            }
+        }
+
+        if (pueblos.isNotEmpty()) {
+            HorizontalDivider()
+            Text("Pueblos y municipios (${pueblos.size})", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Separados de los barrios de València ciudad",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                pueblos.take(30).forEach { pueblo ->
+                    FilterChip(
+                        selected = pueblo in f.localidades,
+                        onClick = {
+                            onUpdateFilter { cur ->
+                                val next = if (pueblo in cur.localidades) cur.localidades - pueblo else cur.localidades + pueblo
+                                cur.copy(localidades = next)
+                            }
+                        },
+                        label = { Text(pueblo) }
                     )
                 }
             }
@@ -662,6 +729,7 @@ private fun PlazaDetailSheet(
     onOpenColegio: () -> Unit,
     onClose: () -> Unit
 ) {
+    val context = LocalContext.current
     val p = item.plaza
     val c = item.centro
     val itinerantes = remember(p.itineranteDetalleJson) { GvaPdfExtractor.parseItineranteJson(p.itineranteDetalleJson) }
@@ -738,6 +806,46 @@ private fun PlazaDetailSheet(
         }
 
         Spacer(modifier = Modifier.height(6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = {
+                    ValenciaGeoCatalog.openSchoolInGoogleMaps(
+                        context = context,
+                        nombre = p.centroNombre,
+                        localidad = p.localidad,
+                        provincia = p.provincia,
+                        codigo = p.centroCodigo
+                    )
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("plaza_google_maps_button")
+            ) {
+                Icon(Icons.Outlined.Directions, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Google Maps", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            OutlinedButton(
+                onClick = {
+                    ValenciaGeoCatalog.openSchoolInGoogleBrowser(
+                        context = context,
+                        nombre = p.centroNombre,
+                        localidad = p.localidad,
+                        provincia = p.provincia,
+                        codigo = p.centroCodigo
+                    )
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .testTag("plaza_google_search_button")
+            ) {
+                Icon(Icons.Outlined.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Ver en Google", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = onOpenColegio,

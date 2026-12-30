@@ -1,7 +1,9 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,18 +17,25 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.outlined.Analytics
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.Map
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.PictureAsPdf
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.School
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Button
@@ -35,11 +44,22 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,42 +67,20 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import com.example.data.holidays.MadridTime
-import com.example.data.model.SpecialtyGroup
-import com.example.ui.AppTab
-import com.example.ui.MainUiState
-import com.example.ui.components.MetricCard
-import com.example.ui.components.StatusPill
-import com.example.ui.components.specialtyColor
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.outlined.AutoAwesome
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Mic
-import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material.icons.outlined.Stop
-import androidx.compose.material.icons.outlined.VolumeOff
-import androidx.compose.material.icons.outlined.VolumeUp
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import com.example.ai.AiQueryUiState
 import com.example.ai.AssistantAction
 import com.example.ai.AssistantActionType
+import com.example.data.holidays.MadridTime
+import com.example.data.model.GlobalSpecialtyScope
+import com.example.ui.AppTab
+import com.example.ui.MainUiState
+import com.example.ui.components.MetricCard
+import com.example.ui.components.specialtyColor
 import com.example.ui.theme.BadgeError
 import com.example.ui.theme.BadgeSustitucion
-import com.example.ui.theme.BadgeVacante
 import com.example.ui.theme.BadgeWarning
 import com.example.ui.theme.BadgeWarningBg
 
@@ -92,8 +90,12 @@ fun InicioScreen(
     onCheckNow: () -> Unit,
     onImportPdf: () -> Unit,
     onOpenTab: (AppTab) -> Unit,
+    onOpenPdfArchive: () -> Unit = {},
+    onSelectGlobalScope: (GlobalSpecialtyScope) -> Unit = {},
     onOpenLocalPdf: (String) -> Unit,
     onAskAi: (String) -> Unit = {},
+    onGenerateAiDocument: (String) -> Unit = {},
+    onShareAiDocument: (String, String, String) -> Unit = { _, _, _ -> },
     onStartVoiceAsk: () -> Unit = {},
     onToggleSpeakAi: () -> Unit = {},
     onToggleVoiceReply: () -> Unit = {},
@@ -101,21 +103,25 @@ fun InicioScreen(
     onDismissAi: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val activeScope = state.preferences.globalSpecialtyScope
     val latestConv = state.convocatorias.firstOrNull { it.isActiveVersion }
-    val latestPlazas = latestConv?.let { c -> state.allPlazas.filter { it.plaza.convocatoriaId == c.id } }.orEmpty()
-    val lastCheck = state.checkLogs.firstOrNull()
+    val countsAllByGroup = remember(state.allPlazas) {
+        state.allPlazas.groupingBy { it.plaza.especialidadGrupo }.eachCount()
+    }
     var aiInput by remember { mutableStateOf("") }
+    var aiDocMode by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // 1. Clean, friendly Hero Header
         item {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(MaterialTheme.shapes.large)
+                    .clip(RoundedCornerShape(24.dp))
                     .background(
                         Brush.linearGradient(
                             colors = listOf(
@@ -135,50 +141,44 @@ fun InicioScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "Plazas Docentes CV",
-                                style = MaterialTheme.typography.headlineLarge,
+                                style = MaterialTheme.typography.headlineMedium,
+                                fontWeight = FontWeight.Bold,
                                 color = Color.White
                             )
+                            Spacer(modifier = Modifier.height(2.dp))
                             Text(
-                                text = "Generalitat Valenciana · 100 % local y gratis",
+                                text = "Próxima revisión: ${state.nextWindowLabel}",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = Color.White.copy(alpha = 0.85f)
+                                color = Color.White.copy(alpha = 0.88f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
+                        Spacer(modifier = Modifier.width(8.dp))
                         Surface(
                             shape = RoundedCornerShape(999.dp),
-                            color = Color.White.copy(alpha = 0.18f)
+                            color = Color.White.copy(alpha = 0.2f)
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 Icon(
                                     imageVector = if (state.windowStatus.inWindow) Icons.Outlined.CheckCircle else Icons.Outlined.Schedule,
                                     contentDescription = null,
                                     tint = Color.White,
-                                    modifier = Modifier.size(16.dp)
+                                    modifier = Modifier.size(14.dp)
                                 )
                                 Text(
-                                    text = if (state.windowStatus.inWindow) "Vigilancia" else "En espera",
+                                    text = if (state.windowStatus.inWindow) "Activa" else "En espera",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White
+                                    color = Color.White,
+                                    maxLines = 1
                                 )
                             }
                         }
                     }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Text(
-                        text = state.windowStatus.reason,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.95f)
-                    )
-                    Text(
-                        text = "Próxima franja: ${state.nextWindowLabel}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.82f)
-                    )
 
                     Spacer(modifier = Modifier.height(16.dp))
                     Row(
@@ -188,6 +188,7 @@ fun InicioScreen(
                         Button(
                             onClick = onCheckNow,
                             enabled = !state.isCheckingWeb && !state.isProcessingPdf,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = Color.White,
                                 contentColor = MaterialTheme.colorScheme.primary
@@ -204,45 +205,187 @@ fun InicioScreen(
                                     color = MaterialTheme.colorScheme.primary
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Revisando…")
+                                Text("Buscando…", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             } else {
                                 Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Comprobar ahora")
+                                Text("Comprobar", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
 
                         FilledTonalButton(
                             onClick = onImportPdf,
                             enabled = !state.isProcessingPdf,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
                             colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = Color.White.copy(alpha = 0.2f),
+                                containerColor = Color.White.copy(alpha = 0.22f),
                                 contentColor = Color.White
                             ),
                             modifier = Modifier
                                 .height(48.dp)
                                 .testTag("import_pdf_button")
                         ) {
-                            Icon(Icons.Outlined.UploadFile, contentDescription = "Importar PDF", modifier = Modifier.size(18.dp))
+                            Icon(Icons.Outlined.UploadFile, contentDescription = "Subir PDF", modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("PDF")
+                            Text("Subir PDF", maxLines = 1)
                         }
                     }
                 }
             }
         }
 
+        // 2. Global Specialty Selector (simple & friendly)
+        item {
+            GlobalSpecialtyScopeCard(
+                selectedScope = activeScope,
+                totalAll = state.allPlazas.size,
+                countsByGroup = countsAllByGroup,
+                onSelect = onSelectGlobalScope
+            )
+        }
+
+        // 3. Clean 2-KPI Summary Row (tappable to open Plazas)
+        item {
+            val sustCount = remember(state.scopedPlazas) {
+                state.scopedPlazas.count { it.plaza.esSustitucionConfirmada }
+            }
+            val vacCount = remember(state.scopedPlazas) {
+                state.scopedPlazas.count { it.plaza.tipoPlaza.contains("VACANTE", true) }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                MetricCard(
+                    title = activeScope.shortLabel,
+                    value = state.scopedPlazas.size.toString(),
+                    subtitle = if (activeScope == GlobalSpecialtyScope.TODAS) "plazas en total" else "de ${state.allPlazas.size} plazas",
+                    icon = Icons.Outlined.School,
+                    accent = activeScope.groupName?.let { specialtyColor(it) } ?: MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(MaterialTheme.shapes.medium)
+                        .clickable { onOpenTab(AppTab.PLAZAS) }
+                )
+                MetricCard(
+                    title = "Sustituciones",
+                    value = sustCount.toString(),
+                    subtitle = "$vacCount vacantes",
+                    icon = Icons.Outlined.CalendarToday,
+                    accent = BadgeSustitucion,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(MaterialTheme.shapes.medium)
+                        .clickable { onOpenTab(AppTab.PLAZAS) }
+                )
+            }
+        }
+
+        // 4. Compact Latest PDF Card
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Último listado",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (state.convocatorias.isNotEmpty()) {
+                            TextButton(
+                                onClick = onOpenPdfArchive,
+                                modifier = Modifier.testTag("home_open_pdf_archive_button")
+                            ) {
+                                Text("Ver todos (${state.convocatorias.size})")
+                            }
+                        }
+                    }
+
+                    if (latestConv == null) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Aún no hay ningún listado guardado. Pulsa «Comprobar» o sube un PDF desde tu móvil.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = latestConv.titulo,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = buildString {
+                                append(MadridTime.formatDisplayDate(latestConv.fechaDocumento))
+                                if (latestConv.pdfPageCount > 0) {
+                                    append(" · ${latestConv.pdfPageCount} hojas útiles")
+                                }
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            FilledTonalButton(
+                                onClick = { onOpenTab(AppTab.PLAZAS) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                            ) {
+                                Icon(Icons.Outlined.Description, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Ver plazas", maxLines = 1)
+                            }
+                            if (latestConv.pdfLocalPath.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = { onOpenLocalPdf(latestConv.pdfLocalPath) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                ) {
+                                    Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Abrir PDF", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Friendly AI Assistant Bar (no preset phrases)
         item {
             AiAssistantCard(
                 input = aiInput,
                 onInputChange = { aiInput = it },
+                docMode = aiDocMode,
+                onDocModeChange = { aiDocMode = it },
                 aiState = state.aiState,
                 onSubmit = { q ->
                     if (q.isNotBlank()) {
-                        onAskAi(q)
+                        if (aiDocMode) onGenerateAiDocument(q) else onAskAi(q)
                         aiInput = ""
                     }
                 },
+                onOpenPdf = onOpenLocalPdf,
+                onShareDoc = onShareAiDocument,
                 onVoiceClick = onStartVoiceAsk,
                 onToggleSpeak = onToggleSpeakAi,
                 voiceReplyEnabled = state.preferences.voiceReplyEnabled,
@@ -252,6 +395,7 @@ fun InicioScreen(
             )
         }
 
+        // Optional warning only when holiday calendar needs updating
         if (state.windowStatus.isCalendarOutdated) {
             item {
                 Surface(
@@ -266,7 +410,7 @@ fun InicioScreen(
                     ) {
                         Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = BadgeWarning)
                         Text(
-                            text = "El calendario oficial de festivos está cargado hasta ${state.updatedThroughYear}. Revisa o añade festivos en Ajustes.",
+                            text = "Calendario de festivos cargado hasta ${state.updatedThroughYear}. Puedes revisarlo en Ajustes.",
                             style = MaterialTheme.typography.bodySmall,
                             color = BadgeWarning
                         )
@@ -274,210 +418,62 @@ fun InicioScreen(
                 }
             }
         }
-
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                MetricCard(
-                    title = "Ofertadas",
-                    value = state.allPlazas.size.toString(),
-                    subtitle = "${state.convocatorias.count { it.isActiveVersion }} convocatorias",
-                    icon = Icons.Outlined.School,
-                    accent = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.weight(1f)
-                )
-                MetricCard(
-                    title = "Sustituciones",
-                    value = state.allPlazas.count { it.plaza.esSustitucionConfirmada }.toString(),
-                    subtitle = "${state.allPlazas.count { it.plaza.tipoPlaza.contains("VACANTE", true) }} vacantes",
-                    icon = Icons.Outlined.CalendarToday,
-                    accent = BadgeSustitucion,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-
-        item {
-            Card(
-                shape = MaterialTheme.shapes.medium,
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Última publicación archivada",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        if (latestConv != null) {
-                            StatusPill(
-                                label = "v${latestConv.versionNumber}",
-                                color = BadgeVacante
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    if (latestConv == null) {
-                        Text(
-                            text = "Todavía no hay listados descargados. Pulsa «Comprobar ahora» para consultar la web oficial de la GVA o importa un PDF provisional desde tu móvil.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        Text(
-                            text = latestConv.titulo,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Fecha doc.: ${MadridTime.formatDisplayDate(latestConv.fechaDocumento)} · ${latestConv.pdfPageCount} páginas · ${latestConv.matchingRowsExtracted} de ${latestConv.totalRowsInPdf} filas",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        val byGroup = latestPlazas.groupingBy { it.plaza.especialidadGrupo }.eachCount()
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            SpecialtyGroup.entries.forEach { g ->
-                                val count = byGroup[g.name] ?: 0
-                                if (count > 0) {
-                                    StatusPill(
-                                        label = "${g.shortLabel}: $count",
-                                        color = specialtyColor(g.name)
-                                    )
-                                }
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(
-                                onClick = { onOpenTab(AppTab.PLAZAS) },
-                                modifier = Modifier.height(48.dp)
-                            ) {
-                                Icon(Icons.Outlined.Description, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Ver plazas")
-                            }
-                            if (latestConv.pdfLocalPath.isNotBlank()) {
-                                FilledTonalButton(
-                                    onClick = { onOpenLocalPdf(latestConv.pdfLocalPath) },
-                                    modifier = Modifier.height(48.dp)
-                                ) {
-                                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Abrir PDF")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Card(
-                shape = MaterialTheme.shapes.medium,
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Última comprobación", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    if (lastCheck == null) {
-                        Text(
-                            text = "Sin comprobaciones registradas aún.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        Text(
-                            text = "${MadridTime.formatDateTime(lastCheck.timestampMillis)} · ${lastCheck.trigger}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            text = lastCheck.message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-        }
-
-        item {
-            Text(
-                text = "Accesos rápidos",
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(top = 4.dp)
-            )
-        }
-
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                QuickActionTile(
-                    title = "Mapa de centros",
-                    subtitle = "${state.centros.count { it.latitud != null }} geolocalizados",
-                    icon = Icons.Outlined.Map,
-                    onClick = { onOpenTab(AppTab.MAPA) },
-                    modifier = Modifier.weight(1f)
-                )
-                QuickActionTile(
-                    title = "Histórico y datos",
-                    subtitle = "Tendencias y rankings",
-                    icon = Icons.Outlined.Analytics,
-                    onClick = { onOpenTab(AppTab.HISTORICO) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
     }
 }
 
 @Composable
-private fun QuickActionTile(
-    title: String,
-    subtitle: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
+private fun GlobalSpecialtyScopeCard(
+    selectedScope: GlobalSpecialtyScope,
+    totalAll: Int,
+    countsByGroup: Map<String, Int>,
+    onSelect: (GlobalSpecialtyScope) -> Unit
 ) {
     Card(
-        shape = MaterialTheme.shapes.medium,
+        shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        modifier = modifier.clickable(onClick = onClick)
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "¿Qué plazas quieres ver?",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                Icon(
-                    Icons.AutoMirrored.Filled.ArrowForward,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(16.dp)
-                )
+                GlobalSpecialtyScope.entries.forEach { scope ->
+                    val isSelected = scope == selectedScope
+                    val count = if (scope.groupName == null) totalAll else (countsByGroup[scope.groupName] ?: 0)
+                    val chipAccent = scope.groupName?.let { specialtyColor(it) } ?: MaterialTheme.colorScheme.primary
+                    FilterChip(
+                        selected = isSelected,
+                        onClick = { onSelect(scope) },
+                        label = {
+                            Text(
+                                text = if (totalAll > 0) "${scope.shortLabel} ($count)" else scope.shortLabel,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = chipAccent,
+                            selectedLabelColor = Color.White
+                        ),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("global_scope_chip_${scope.name.lowercase()}")
+                    )
+                }
             }
-            Spacer(modifier = Modifier.height(10.dp))
-            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -486,8 +482,12 @@ private fun QuickActionTile(
 private fun AiAssistantCard(
     input: String,
     onInputChange: (String) -> Unit,
+    docMode: Boolean,
+    onDocModeChange: (Boolean) -> Unit,
     aiState: AiQueryUiState,
     onSubmit: (String) -> Unit,
+    onOpenPdf: (String) -> Unit,
+    onShareDoc: (String, String, String) -> Unit,
     onVoiceClick: () -> Unit,
     onToggleSpeak: () -> Unit,
     voiceReplyEnabled: Boolean,
@@ -495,17 +495,10 @@ private fun AiAssistantCard(
     onRunAction: (AssistantAction) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val suggestions = listOf(
-        "¿Cuándo salió la última convocatoria?",
-        "¿Cuántas plazas hay en Ruzafa?",
-        "Resumen de sustituciones",
-        "¿Qué colegio oferta más plazas?"
-    )
-
     Card(
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -517,54 +510,87 @@ private fun AiAssistantCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(
-                    Icons.Outlined.AutoAwesome,
+                    imageVector = if (docMode) Icons.Outlined.PictureAsPdf else Icons.Outlined.AutoAwesome,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(18.dp)
                 )
                 Text(
-                    text = "Pregunta sobre tus plazas",
+                    text = if (docMode) "Crear documento con IA" else "Pregunta sobre tus plazas",
                     style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
-                Spacer(modifier = Modifier.weight(1f))
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (voiceReplyEnabled) {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    },
-                    modifier = Modifier
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable(onClick = onToggleVoiceReply)
-                        .testTag("ai_voice_reply_toggle")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                if (!docMode) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (voiceReplyEnabled) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        modifier = Modifier
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(onClick = onToggleVoiceReply)
+                            .testTag("ai_voice_reply_toggle")
                     ) {
-                        Icon(
-                            imageVector = if (voiceReplyEnabled) Icons.Outlined.VolumeUp else Icons.Outlined.VolumeOff,
-                            contentDescription = if (voiceReplyEnabled) "Desactivar respuesta por voz" else "Activar respuesta por voz",
-                            tint = if (voiceReplyEnabled) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = if (voiceReplyEnabled) "Voz sí" else "Solo texto",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (voiceReplyEnabled) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (voiceReplyEnabled) Icons.AutoMirrored.Outlined.VolumeUp else Icons.AutoMirrored.Outlined.VolumeOff,
+                                contentDescription = if (voiceReplyEnabled) "Desactivar respuesta por voz" else "Activar respuesta por voz",
+                                tint = if (voiceReplyEnabled) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = if (voiceReplyEnabled) "Voz" else "Texto",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (voiceReplyEnabled) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
 
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = !docMode,
+                    onClick = { onDocModeChange(false) },
+                    label = { Text("Pregunta") },
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("ai_mode_question_chip")
+                )
+                FilterChip(
+                    selected = docMode,
+                    onClick = { onDocModeChange(true) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Outlined.PictureAsPdf,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = { Text("Crear PDF") },
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("ai_mode_document_chip")
+                )
+            }
+
             Surface(
                 shape = RoundedCornerShape(999.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -578,7 +604,7 @@ private fun AiAssistantCard(
                         onValueChange = onInputChange,
                         placeholder = {
                             Text(
-                                "Pregunta por voz o escrito…",
+                                text = if (docMode) "Explica qué documento quieres…" else "Escribe o usa el micro…",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -600,13 +626,13 @@ private fun AiAssistantCard(
                     ) {
                         Icon(
                             Icons.Outlined.Mic,
-                            contentDescription = "Preguntar por voz",
+                            contentDescription = "Dictar por voz",
                             tint = MaterialTheme.colorScheme.primary
                         )
                     }
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
+                        color = if (docMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primaryContainer,
                         modifier = Modifier
                             .height(48.dp)
                             .clip(RoundedCornerShape(999.dp))
@@ -621,29 +647,19 @@ private fun AiAssistantCard(
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(
-                                Icons.Outlined.AutoAwesome,
-                                contentDescription = "Preguntar",
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                imageVector = if (docMode) Icons.Outlined.PictureAsPdf else Icons.Outlined.AutoAwesome,
+                                contentDescription = if (docMode) "Generar documento PDF" else "Preguntar",
+                                tint = if (docMode) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onPrimaryContainer,
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = "Preguntar",
+                                text = if (docMode) "Generar" else "Preguntar",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                color = if (docMode) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onPrimaryContainer
                             )
                         }
                     }
-                }
-            }
-
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(suggestions) { prompt ->
-                    AssistChip(
-                        onClick = { onSubmit(prompt) },
-                        label = { Text(prompt, maxLines = 1) },
-                        modifier = Modifier.height(48.dp)
-                    )
                 }
             }
 
@@ -671,10 +687,103 @@ private fun AiAssistantCard(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "Analizando tus datos…",
+                                        text = if (aiState.isDocument) "Preparando tu documento PDF…" else "Buscando respuesta…",
                                         style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.Medium
                                     )
+                                }
+                            }
+                        }
+                    }
+                    is AiQueryUiState.DocumentSuccess -> {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.32f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("ai_generated_doc_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = aiState.spec.title,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Text(
+                                            text = buildString {
+                                                if (aiState.spec.subtitle.isNotBlank()) {
+                                                    append(aiState.spec.subtitle).append(" · ")
+                                                }
+                                                append("${aiState.pageCount} pág.")
+                                                if (aiState.spec.tableRows.isNotEmpty()) {
+                                                    append(" · ${aiState.spec.tableRows.size} filas")
+                                                }
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(onClick = onDismiss) {
+                                        Icon(Icons.Outlined.Close, contentDescription = "Cerrar documento")
+                                    }
+                                }
+                                if (aiState.spec.summary.isNotBlank()) {
+                                    Text(
+                                        text = aiState.spec.summary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 4,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = { onOpenPdf(aiState.pdfPath) },
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("ai_doc_open_pdf_button")
+                                    ) {
+                                        Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Abrir PDF", maxLines = 1)
+                                    }
+                                    FilledTonalButton(
+                                        onClick = {
+                                            onShareDoc(aiState.pdfPath, "application/pdf", aiState.spec.title)
+                                        },
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("ai_doc_share_pdf_button")
+                                    ) {
+                                        Text("Compartir", maxLines = 1)
+                                    }
+                                    if (!aiState.csvPath.isNullOrBlank()) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                onShareDoc(aiState.csvPath, "text/csv", aiState.spec.title)
+                                            },
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .testTag("ai_doc_share_csv_button")
+                                        ) {
+                                            Text("CSV", maxLines = 1)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -692,7 +801,7 @@ private fun AiAssistantCard(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Error al consultar la IA",
+                                        text = "No se pudo consultar la IA",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = BadgeError,
                                         fontWeight = FontWeight.Bold
@@ -741,31 +850,6 @@ private fun AiAssistantCard(
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
-                                if (aiState.spokenAnswer.isNotBlank() && aiState.spokenAnswer != aiState.answer) {
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                                        ) {
-                                            Text(
-                                                text = "Explicación de voz en español",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                            Text(
-                                                text = aiState.spokenAnswer,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 3,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                }
                                 if (!aiState.ttsError.isNullOrBlank()) {
                                     Text(
                                         text = "Voz: ${aiState.ttsError}",
@@ -785,7 +869,7 @@ private fun AiAssistantCard(
                                             .testTag("ai_speak_button")
                                     ) {
                                         Icon(
-                                            imageVector = if (aiState.isSpeaking) Icons.Outlined.Stop else Icons.Outlined.VolumeUp,
+                                            imageVector = if (aiState.isSpeaking) Icons.Outlined.Stop else Icons.AutoMirrored.Outlined.VolumeUp,
                                             contentDescription = if (aiState.isSpeaking) "Detener voz" else "Escuchar respuesta",
                                             modifier = Modifier.size(18.dp)
                                         )
@@ -803,7 +887,7 @@ private fun AiAssistantCard(
                                             Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                             Spacer(modifier = Modifier.width(4.dp))
                                             Text(
-                                                aiState.action.label.ifBlank { "Ejecutar" },
+                                                aiState.action.label.ifBlank { "Ver" },
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
@@ -818,4 +902,3 @@ private fun AiAssistantCard(
         }
     }
 }
-

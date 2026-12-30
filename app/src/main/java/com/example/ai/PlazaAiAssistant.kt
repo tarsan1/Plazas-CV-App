@@ -4,18 +4,39 @@ import android.util.Log
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 private const val AI_TAG = "PlazaAiAssistant"
-private const val AI_TIMEOUT_MS = 30_000L
+private const val AI_TIMEOUT_MS = 25_000L
+private const val DOC_PRIMARY_TIMEOUT_MS = 25_000L
+private const val DOC_FALLBACK_TIMEOUT_MS = 35_000L
+
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded",
+)
 
 enum class AssistantActionType {
     NONE,
@@ -24,7 +45,8 @@ enum class AssistantActionType {
     OPEN_COLEGIO,
     FOCUS_MAP_CENTRO,
     CHECK_NOW,
-    SYNC_GEO
+    SYNC_GEO,
+    CREATE_DOCUMENT
 }
 
 data class AssistantAction(
@@ -47,7 +69,7 @@ data class AssistantReply(
 
 sealed interface AiQueryUiState {
     data object Idle : AiQueryUiState
-    data class Loading(val question: String) : AiQueryUiState
+    data class Loading(val question: String, val isDocument: Boolean = false) : AiQueryUiState
     data class Success(
         val question: String,
         val answer: String,
@@ -56,12 +78,21 @@ sealed interface AiQueryUiState {
         val isSpeaking: Boolean = false,
         val ttsError: String? = null
     ) : AiQueryUiState
+    data class DocumentSuccess(
+        val question: String,
+        val spec: GeneratedDocumentSpec,
+        val pdfPath: String,
+        val csvPath: String?,
+        val pageCount: Int
+    ) : AiQueryUiState
     data class Error(val question: String, val message: String) : AiQueryUiState
 }
 
 /**
- * Fast, free, keyless assistant powered by Firebase AI Logic (`gemini-3.5-flash-lite`, `ThinkingLevel.MINIMAL`).
- * Uses structured JSON schema output so the assistant answers accurately in Spanish and can trigger real app actions.
+ * Free, keyless assistant powered by Firebase AI Logic:
+ * - Fast Q&A: `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`)
+ * - Structured Document Generation (PDF + CSV): `gemini-4-hydrogen` (`ThinkingLevel.LOW`)
+ *   with automatic split-timeout failover to `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`).
  */
 class PlazaAiAssistant {
 
@@ -75,10 +106,10 @@ class PlazaAiAssistant {
             ),
             "actionType" to Schema.enumeration(
                 values = AssistantActionType.entries.map { it.name },
-                description = "Acción opcional en la app solicitada por el usuario o útil como acceso rápido."
+                description = "Acción opcional en la app solicitada por el usuario. Usa CREATE_DOCUMENT si el usuario pide preparar, generar o exportar un documento, informe, resumen en PDF o tabla descargable."
             ),
             "actionLabel" to Schema.string(
-                description = "Texto corto para el botón de acción (ej. 'Ver plazas en Ruzafa', 'Abrir colegio'). Vacío si actionType es NONE.",
+                description = "Texto corto para el botón de acción (ej. 'Crear PDF', 'Ver plazas en Ruzafa', 'Abrir colegio'). Vacío si actionType es NONE.",
                 nullable = true
             ),
             "targetTab" to Schema.enumeration(
@@ -86,7 +117,7 @@ class PlazaAiAssistant {
                 description = "Pestaña destino si actionType es OPEN_TAB."
             ),
             "searchQuery" to Schema.string(
-                description = "Texto de búsqueda si el usuario pide buscar un centro o localidad.",
+                description = "Texto de búsqueda o petición de documento si aplica.",
                 nullable = true
             ),
             "barrio" to Schema.string(
@@ -122,7 +153,101 @@ class PlazaAiAssistant {
         )
     )
 
-    private val model: GenerativeModel by lazy {
+    private val documentSchema = Schema.obj(
+        properties = mapOf(
+            "title" to Schema.string(
+                description = "Título claro y profesional del documento en español (máx. 80 caracteres)."
+            ),
+            "subtitle" to Schema.string(
+                description = "Ámbito temporal, territorial y de especialidad del informe (ej. 'València ciudad · Primaria (128) · Últimos 3 meses')."
+            ),
+            "summary" to Schema.string(
+                description = "Resumen ejecutivo de 2 a 4 frases claras en español de España basado SOLO en DATOS_APP."
+            ),
+            "keyMetrics" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "label" to Schema.string(description = "Etiqueta corta (máx. 20 caracteres, ej. 'Total plazas')."),
+                        "value" to Schema.string(description = "Cifra o dato exacto (ej. '42', '18 colegios').")
+                    )
+                ),
+                description = "Entre 2 y 4 indicadores numéricos clave exactos."
+            ),
+            "sections" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "heading" to Schema.string(description = "Título breve de la sección."),
+                        "body" to Schema.string(description = "Análisis breve y útil en español claro."),
+                        "bullets" to Schema.array(
+                            items = Schema.string(),
+                            description = "Puntos clave opcionales (0 a 5)."
+                        )
+                    ),
+                    optionalProperties = listOf("bullets")
+                ),
+                description = "De 1 a 4 secciones analíticas claras."
+            ),
+            "tableTitle" to Schema.string(
+                description = "Título corto de la tabla de datos principal."
+            ),
+            "tableHeaders" to Schema.array(
+                items = Schema.string(),
+                description = "Encabezados cortos de columna (entre 3 y 7 columnas)."
+            ),
+            "tableRows" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "cells" to Schema.array(
+                            items = Schema.string(),
+                            description = "Valores en el mismo orden exacto que tableHeaders."
+                        )
+                    )
+                ),
+                description = "Filas exactas extraídas de DATOS_APP (ordenadas por relevancia o ranking)."
+            ),
+            "footnote" to Schema.string(
+                description = "Nota honesta de fuente y alcance (ej. número de convocatorias analizadas y que son datos reales archivados en la app)."
+            )
+        ),
+        optionalProperties = listOf("tableTitle", "footnote")
+    )
+
+    private val qaInstruction = content {
+        text(
+            """
+            Eres el asistente de voz y texto de la app "Plazas Docentes CV".
+            Responde SIEMPRE en español de España, generando DOS campos distintos:
+            1) "answer": un resumen ESCRITO conciso y fácil de escanear (puedes usar datos concretos, fechas, códigos y horas).
+            2) "spokenAnswer": una explicación HABLADA más humana, natural y cercana, como si se lo contaras en persona a un compañero docente en España. NO leas literalmente el resumen escrito ni enumeres símbolos o corchetes; explica la idea principal y los datos útiles de forma fluida en 2-4 frases.
+            Basarás TODAS tus cifras, fechas, centros, barrios y observaciones EXCLUSIVAMENTE en el bloque DATOS_APP recibido.
+            Si un dato no aparece o aún no hay convocatorias descargadas, dilo con honestidad y sugiere pulsar "Comprobar" o subir un PDF.
+            Nunca inventes plazas ni centros. Solo existen las especialidades de Maestros: 120 Infantil, 121 Inglés, 128 Primaria, 153 FPA - Maestros y 156 FPA Comunicación (Inglés).
+            Respeta el bloque FILTRO_GLOBAL_APP_ACTIVO (p. ej. Solo Primaria, Solo Inglés, Solo Infantil, Solo FPA o Todo) al responder.
+            Distingue siempre entre València ciudad (solo casco urbano) y los pueblos de la provincia de València.
+            Distingue siempre entre VACANTE, SUSTITUCIÓN DETERMINADA y SUSTITUCIÓN INDETERMINADA.
+            Si el usuario pide preparar, crear o generar un documento, informe, PDF o tabla descargable (ej. "prepárame un documento con..."), usa actionType = "CREATE_DOCUMENT", actionLabel = "Crear PDF" y pon la petición en searchQuery.
+            """.trimIndent()
+        )
+    }
+
+    private val documentInstruction = content {
+        text(
+            """
+            Eres un analista experto en los listados docentes de la Generalitat Valenciana para la app "Plazas Docentes CV".
+            Tu tarea es generar un DOCUMENTO/INFORME profesional, claro, útil y exacto en español de España en formato JSON estricto según el esquema.
+            REGLAS OBLIGATORIAS:
+            1) Usa EXCLUSIVAMENTE los datos reales de DATOS_APP. NUNCA inventes centros, cifras, fechas, barrios ni observaciones.
+            2) Respeta exactamente la diferencia entre VALÈNCIA CIUDAD (casco urbano) y los pueblos de la provincia de València.
+            3) Distingue siempre entre VACANTE, SUSTITUCIÓN DETERMINADA y SUSTITUCIÓN INDETERMINADA.
+            4) Solo existen estas especialidades de Maestros en la app: 120 Infantil, 121 Inglés, 128 Primaria, 153 FPA - Maestros y 156 FPA Comunicación (Inglés).
+            5) Cuando el usuario pida un ranking (ej. colegios de València ciudad con más plazas de Primaria en los últimos 3 meses), usa directamente los bloques precalculados exactos de DATOS_APP para que los números cuadren al 100 %.
+            6) Si no hay suficientes datos para la ventana o filtro pedido, dilo honestamente en "summary" y "footnote", y muestra los datos más cercanos disponibles si los hay (indicándolo claramente).
+            7) Diseña la tabla con columnas compactas y claras (máx. 7 columnas) para que quede impecable en un PDF A4 vertical. Cada fila debe tener el mismo número de celdas que tableHeaders.
+            """.trimIndent()
+        )
+    }
+
+    private val fastModel: GenerativeModel by lazy {
         Firebase.ai.generativeModel(
             modelName = "gemini-3.5-flash-lite",
             generationConfig = generationConfig {
@@ -133,22 +258,65 @@ class PlazaAiAssistant {
                     thinkingLevel = ThinkingLevel.MINIMAL
                 }
             },
-            systemInstruction = content {
-                text(
-                    """
-                    Eres el asistente de voz y texto de la app "Plazas Docentes CV".
-                    Responde SIEMPRE en español de España, generando DOS campos distintos:
-                    1) "answer": un resumen ESCRITO conciso y fácil de escanear (puedes usar datos concretos, fechas, códigos y horas).
-                    2) "spokenAnswer": una explicación HABLADA más humana, natural y cercana, como si se lo contaras en persona a un compañero docente en España. NO leas literalmente el resumen escrito ni enumeres símbolos o corchetes; explica la idea principal y los datos útiles de forma fluida en 2-4 frases.
-                    Basarás TODAS tus cifras, fechas, centros, barrios y observaciones EXCLUSIVAMENTE en el bloque DATOS_APP recibido.
-                    Si un dato no aparece o aún no hay convocatorias descargadas, dilo con honestidad y sugiere pulsar "Comprobar ahora" o importar un PDF.
-                    Nunca inventes plazas ni centros. Solo existen las 4 especialidades de Maestros: 120 Infantil, 121 Inglés, 128 Primaria y 153 FPA - Maestros.
-                    Distingue siempre entre VACANTE, SUSTITUCIÓN DETERMINADA y SUSTITUCIÓN INDETERMINADA.
-                    Si el usuario pide una acción ("abre el mapa", "muéstrame plazas de Ruzafa", "comprueba ahora", "sincroniza colegios", "abre el historial del CEIP..."), rellena actionType y los campos opcionales correspondientes junto con un actionLabel breve.
-                    """.trimIndent()
-                )
-            }
+            systemInstruction = qaInstruction
         )
+    }
+
+    private fun createDocumentModel(modelName: String, level: ThinkingLevel): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                responseSchema = documentSchema
+                maxOutputTokens = 8192
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
+            },
+            systemInstruction = documentInstruction
+        )
+
+    private val primaryDocModel: GenerativeModel by lazy {
+        // gemini-4-hydrogen defaults to HIGH and rejects MINIMAL with HTTP 400; LOW balances intelligence and speed safely.
+        createDocumentModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
+    }
+
+    private val fallbackDocModel: GenerativeModel by lazy {
+        createDocumentModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.MINIMAL)
+    }
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) {
+            return true
+        }
+        if (e is ServerException) {
+            val message = e.message.orEmpty().lowercase()
+            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                return false
+            }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+        }
+        return false
+    }
+
+    private suspend fun <T> runWithDocFallback(
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(DOC_PRIMARY_TIMEOUT_MS) { block(primaryDocModel) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(AI_TAG, "Primary document model timed out after ${DOC_PRIMARY_TIMEOUT_MS}ms; falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) {
+                throw e
+            }
+            Log.w(AI_TAG, "Primary document model hit transient error; falling back", e)
+        }
+        return withTimeout(DOC_FALLBACK_TIMEOUT_MS) { block(fallbackDocModel) }
     }
 
     suspend fun ask(question: String, dataSnapshot: String): Result<AssistantReply> {
@@ -161,7 +329,7 @@ class PlazaAiAssistant {
             }
             val jsonString = withTimeout(AI_TIMEOUT_MS) {
                 val buffer = StringBuilder()
-                model.generateContentStream(prompt).collect { chunk ->
+                fastModel.generateContentStream(prompt).collect { chunk ->
                     buffer.append(chunk.text.orEmpty())
                 }
                 buffer.toString()
@@ -177,7 +345,46 @@ class PlazaAiAssistant {
             throw e
         } catch (e: Exception) {
             Log.e(AI_TAG, "Gemini request failed", e)
-            Result.failure(Exception(e.localizedMessage ?: "Error al consultar la IA.", e))
+            Result.failure(Exception(toFriendlyMessage(e), e))
+        }
+    }
+
+    suspend fun generateDocument(request: String, dataSnapshot: String): Result<GeneratedDocumentSpec> {
+        return try {
+            val prompt = buildString {
+                appendLine("DATOS_APP:")
+                appendLine(dataSnapshot)
+                appendLine("\nINSTRUCCION_DOCUMENTO_USUARIO:")
+                appendLine(request.trim())
+            }
+            val jsonString = runWithDocFallback { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    buffer.append(chunk.text.orEmpty())
+                }
+                buffer.toString()
+            }
+            if (jsonString.isBlank()) {
+                return Result.failure(IllegalStateException("La IA devolvió un documento vacío."))
+            }
+            Result.success(AiDocumentGenerator.parseDocumentSpecJson(jsonString))
+        } catch (e: TimeoutCancellationException) {
+            Log.e(AI_TAG, "Document generation timed out after fallback", e)
+            Result.failure(Exception("La creación del documento tardó demasiado. Inténtalo de nuevo con una petición más concreta.", e))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(AI_TAG, "Document generation failed", e)
+            Result.failure(Exception(toFriendlyMessage(e), e))
+        }
+    }
+
+    private fun toFriendlyMessage(e: Exception): String {
+        val rawMsg = e.localizedMessage ?: e.message.orEmpty()
+        return if (rawMsg.contains("Default FirebaseApp is not initialized", ignoreCase = true)) {
+            "Esta APK se compiló sin app/google-services.json (Firebase no está inicializado). Añade app/google-services.json al repositorio de GitHub y vuelve a compilar la APK."
+        } else {
+            rawMsg.ifBlank { "Error al consultar la IA." }
         }
     }
 

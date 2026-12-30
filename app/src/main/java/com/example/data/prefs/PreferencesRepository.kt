@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.AppPreferences
+import com.example.data.model.GlobalSpecialtyScope
 import com.example.data.model.SpecialtyGroup
 import com.example.data.model.ThemeMode
 import kotlinx.coroutines.flow.Flow
@@ -42,6 +43,10 @@ class PreferencesRepository(private val context: Context) {
         val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
         val LAST_UPDATE_CHECK_EPOCH_MS = longPreferencesKey("last_update_check_epoch_ms")
         val DISMISSED_UPDATE_VERSION = stringPreferencesKey("dismissed_update_version")
+        val LAST_PUBLISHED_DATE_ISO = stringPreferencesKey("last_published_date_iso")
+        val USE_SERVER_FEED = booleanPreferencesKey("use_server_feed")
+        val SERVER_FEED_ETAG = stringPreferencesKey("server_feed_etag")
+        val GLOBAL_SPECIALTY_SCOPE = stringPreferencesKey("global_specialty_scope")
     }
 
     val preferences: Flow<AppPreferences> = context.dataStore.data.map { prefs ->
@@ -60,7 +65,9 @@ class PreferencesRepository(private val context: Context) {
 
         AppPreferences(
             monitoringEnabled = prefs[Keys.MONITORING_ENABLED] ?: true,
-            checkIntervalMinutes = (prefs[Keys.CHECK_INTERVAL_MINUTES] ?: 5).coerceIn(5, 60),
+            checkIntervalMinutes = prefs[Keys.CHECK_INTERVAL_MINUTES]?.let {
+                if (it < 15) 30 else it.coerceIn(15, 120)
+            } ?: 30,
             activeStartHour = (prefs[Keys.ACTIVE_START_HOUR] ?: 8).coerceIn(0, 23),
             activeStartMinute = (prefs[Keys.ACTIVE_START_MINUTE] ?: 0).coerceIn(0, 59),
             activeEndHour = (prefs[Keys.ACTIVE_END_HOUR] ?: 22).coerceIn(0, 23),
@@ -69,7 +76,7 @@ class PreferencesRepository(private val context: Context) {
             wifiOnly = prefs[Keys.WIFI_ONLY] ?: false,
             notifiedSpecialties = notified,
             silentMode = prefs[Keys.SILENT_MODE] ?: false,
-            notifyOnErrors = prefs[Keys.NOTIFY_ON_ERRORS] ?: true,
+            notifyOnErrors = prefs[Keys.NOTIFY_ON_ERRORS] ?: false,
             notifyOnUpdatedVersion = prefs[Keys.NOTIFY_ON_UPDATED_VERSION] ?: true,
             themeMode = themeMode,
             textScaleLarge = prefs[Keys.TEXT_SCALE_LARGE] ?: false,
@@ -80,7 +87,11 @@ class PreferencesRepository(private val context: Context) {
                 ?: com.example.data.update.AppUpdater.DEFAULT_UPDATE_SOURCE,
             autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
             lastUpdateCheckEpochMs = prefs[Keys.LAST_UPDATE_CHECK_EPOCH_MS] ?: 0L,
-            dismissedUpdateVersion = prefs[Keys.DISMISSED_UPDATE_VERSION] ?: ""
+            dismissedUpdateVersion = prefs[Keys.DISMISSED_UPDATE_VERSION] ?: "",
+            lastPublishedDateIso = prefs[Keys.LAST_PUBLISHED_DATE_ISO] ?: "",
+            useServerFeed = prefs[Keys.USE_SERVER_FEED] ?: true,
+            serverFeedEtag = prefs[Keys.SERVER_FEED_ETAG] ?: "",
+            globalSpecialtyScope = GlobalSpecialtyScope.fromNameOrDefault(prefs[Keys.GLOBAL_SPECIALTY_SCOPE])
         )
     }
 
@@ -111,6 +122,10 @@ class PreferencesRepository(private val context: Context) {
             prefs[Keys.AUTO_CHECK_UPDATES] = next.autoCheckUpdates
             prefs[Keys.LAST_UPDATE_CHECK_EPOCH_MS] = next.lastUpdateCheckEpochMs
             prefs[Keys.DISMISSED_UPDATE_VERSION] = next.dismissedUpdateVersion
+            prefs[Keys.LAST_PUBLISHED_DATE_ISO] = next.lastPublishedDateIso
+            prefs[Keys.USE_SERVER_FEED] = next.useServerFeed
+            prefs[Keys.SERVER_FEED_ETAG] = next.serverFeedEtag
+            prefs[Keys.GLOBAL_SPECIALTY_SCOPE] = next.globalSpecialtyScope.name
         }
     }
 }

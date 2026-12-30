@@ -1,6 +1,7 @@
 package com.example.data.pdf
 
 import com.example.data.db.PlazaConCentro
+import com.example.data.geo.ValenciaGeoCatalog
 import com.example.data.holidays.MadridTime
 import com.example.data.model.HistoricalSummary
 import com.example.data.model.NamedCount
@@ -61,12 +62,18 @@ object StatsCalculator {
             }.sortedByDescending { it.count }.take(15)
 
         val topBarriosValencia = items
-            .filter { !it.centro?.barrioValencia.isNullOrBlank() }
-            .groupBy { it.centro!!.barrioValencia!!.trim() }
+            .filter { item ->
+                val loc = item.centro?.localidad ?: item.plaza.localidad
+                val ped = item.centro?.pedania ?: item.plaza.pedania
+                val b = item.centro?.barrioValencia ?: return@filter false
+                ValenciaGeoCatalog.isValenciaCiudadCenter(loc, ped, b) &&
+                    ValenciaGeoCatalog.isUrbanBarrio(b, item.centro.distritoValencia.orEmpty())
+            }
+            .groupBy { ValenciaGeoCatalog.canonicalUrbanBarrioLabel(it.centro!!.barrioValencia) ?: it.centro.barrioValencia!!.trim() }
             .map { (barrio, list) ->
                 NamedCount(
                     name = barrio,
-                    subtitle = list.first().centro?.distritoValencia?.takeIf { it.isNotBlank() } ?: "València",
+                    subtitle = list.first().centro?.distritoValencia?.takeIf { it.isNotBlank() } ?: "València ciudad",
                     count = list.size,
                     secondaryCount = list.count { it.plaza.esSustitucionConfirmada }
                 )

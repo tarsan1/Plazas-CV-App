@@ -12,6 +12,23 @@ enum class SpecialtyGroup(val label: String, val shortLabel: String) {
     }
 }
 
+enum class GlobalSpecialtyScope(
+    val shortLabel: String,
+    val fullLabel: String,
+    val groupName: String?
+) {
+    PRIMARIA("Primaria", "Solo Primaria", SpecialtyGroup.PRIMARIA.name),
+    INGLES("Inglés", "Solo Inglés", SpecialtyGroup.INGLES.name),
+    INFANTIL("Infantil", "Solo Infantil", SpecialtyGroup.INFANTIL.name),
+    ADULTOS("FPA", "Solo FPA", SpecialtyGroup.FPA.name),
+    TODAS("Todo", "Todo a la vez", null);
+
+    companion object {
+        fun fromNameOrDefault(raw: String?): GlobalSpecialtyScope =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: PRIMARIA
+    }
+}
+
 enum class ThemeMode(val label: String) {
     SYSTEM("Sistema"),
     LIGHT("Claro"),
@@ -54,6 +71,7 @@ data class ItineranteCentro(
 data class PlazaFilter(
     val specialties: Set<String> = emptySet(),
     val provincias: Set<String> = emptySet(),
+    val onlyValenciaCiudad: Boolean = false,
     val localidades: Set<String> = emptySet(),
     val barriosValencia: Set<String> = emptySet(),
     val horasMin: Double? = null,
@@ -75,7 +93,7 @@ data class PlazaFilter(
     val activeFilterCount: Int
         get() = listOf(
             specialties.isNotEmpty(),
-            provincias.isNotEmpty(),
+            provincias.isNotEmpty() || onlyValenciaCiudad,
             localidades.isNotEmpty(),
             barriosValencia.isNotEmpty(),
             horasMin != null || horasMax != null || horasExactas != null,
@@ -128,7 +146,7 @@ data class HistoricalSummary(
 
 data class AppPreferences(
     val monitoringEnabled: Boolean = true,
-    val checkIntervalMinutes: Int = 5,
+    val checkIntervalMinutes: Int = 30,
     val activeStartHour: Int = 8,
     val activeStartMinute: Int = 0,
     val activeEndHour: Int = 22,
@@ -137,7 +155,7 @@ data class AppPreferences(
     val wifiOnly: Boolean = false,
     val notifiedSpecialties: Set<String> = SpecialtyGroup.entries.map { it.name }.toSet(),
     val silentMode: Boolean = false,
-    val notifyOnErrors: Boolean = true,
+    val notifyOnErrors: Boolean = false,
     val notifyOnUpdatedVersion: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val textScaleLarge: Boolean = false,
@@ -147,7 +165,11 @@ data class AppPreferences(
     val updateSourceUrl: String = com.example.data.update.AppUpdater.DEFAULT_UPDATE_SOURCE,
     val autoCheckUpdates: Boolean = true,
     val lastUpdateCheckEpochMs: Long = 0L,
-    val dismissedUpdateVersion: String = ""
+    val dismissedUpdateVersion: String = "",
+    val lastPublishedDateIso: String = "",
+    val useServerFeed: Boolean = true,
+    val serverFeedEtag: String = "",
+    val globalSpecialtyScope: GlobalSpecialtyScope = GlobalSpecialtyScope.PRIMARIA
 )
 
 object PlazaTypes {
@@ -163,9 +185,10 @@ object PlazaTypes {
 }
 
 enum class MapBaseLayer(val label: String) {
-    OSM_STANDARD("Google / Calles (OSM)"),
-    OSM_PASTEL("Pastel suave (OSM FR)"),
+    ESRI_STREET("Estilo calles (Esri)"),
+    ESRI_TOPO("Mapa claro (Topo)"),
     IGN_TODO("Calles color (IGN)"),
+    OSM_STANDARD("Calles (OSM)"),
     PNOA_SATELITE("Satélite (PNOA)")
 }
 

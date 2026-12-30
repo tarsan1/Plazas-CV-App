@@ -1,6 +1,7 @@
 package com.example.data.pdf
 
 import com.example.data.db.PlazaConCentro
+import com.example.data.geo.ValenciaGeoCatalog
 import com.example.data.holidays.MadridTime
 import com.example.data.model.DateRangePreset
 import com.example.data.model.JornadaFilter
@@ -46,15 +47,27 @@ object PlazaFilterEngine {
             if (filter.specialties.isNotEmpty() && p.especialidadGrupo !in filter.specialties) {
                 return@filter false
             }
-            if (filter.provincias.isNotEmpty() && p.provincia !in filter.provincias) {
-                return@filter false
+            if (filter.provincias.isNotEmpty() || filter.onlyValenciaCiudad) {
+                val matchesProv = filter.provincias.isNotEmpty() && p.provincia in filter.provincias
+                val matchesCity = filter.onlyValenciaCiudad && ValenciaGeoCatalog.isValenciaCiudadCenter(
+                    localidad = c?.localidad?.ifBlank { p.localidad } ?: p.localidad,
+                    pedania = c?.pedania?.ifBlank { p.pedania } ?: p.pedania,
+                    barrioValencia = c?.barrioValencia
+                )
+                if (!matchesProv && !matchesCity) return@filter false
             }
             if (filter.localidades.isNotEmpty() && p.localidad !in filter.localidades) {
                 return@filter false
             }
             if (filter.barriosValencia.isNotEmpty()) {
-                val barrio = c?.barrioValencia?.trim().orEmpty()
-                if (barrio !in filter.barriosValencia) return@filter false
+                val isCity = ValenciaGeoCatalog.isValenciaCiudadCenter(
+                    localidad = c?.localidad?.ifBlank { p.localidad } ?: p.localidad,
+                    pedania = c?.pedania?.ifBlank { p.pedania } ?: p.pedania,
+                    barrioValencia = c?.barrioValencia
+                )
+                if (!isCity || !ValenciaGeoCatalog.barrioMatches(c?.barrioValencia, filter.barriosValencia)) {
+                    return@filter false
+                }
             }
             when (filter.jornada) {
                 JornadaFilter.COMPLETA -> if (p.horas < 22.99) return@filter false

@@ -26,6 +26,7 @@ import com.example.data.geo.BarrioPolygon
 import com.example.data.holidays.WindowCheckResult
 import com.example.data.model.AppPreferences
 import com.example.data.model.ColegioSummary
+import com.example.data.model.GlobalSpecialtyScope
 import com.example.data.model.HistoricalSummary
 import com.example.data.model.PlazaFilter
 import com.example.data.model.PlazaTypes
@@ -58,9 +59,11 @@ data class MainUiState(
     val preferences: AppPreferences = AppPreferences(),
     val convocatorias: List<ConvocatoriaEntity> = emptyList(),
     val allPlazas: List<PlazaConCentro> = emptyList(),
+    val scopedPlazas: List<PlazaConCentro> = emptyList(),
     val filteredPlazas: List<PlazaConCentro> = emptyList(),
     val centros: List<CentroEntity> = emptyList(),
     val colegios: List<ColegioSummary> = emptyList(),
+    val historicoInitialTab: Int = 0,
     val barriosPolygons: List<BarrioPolygon> = emptyList(),
     val especialidades: List<EspecialidadEquivalenciaEntity> = emptyList(),
     val festivos: List<FestivoEntity> = emptyList(),
@@ -87,6 +90,7 @@ data class MainUiState(
 
 private data class LocalOverlays(
     val activeTab: AppTab = AppTab.INICIO,
+    val historicoInitialTab: Int = 0,
     val filter: PlazaFilter = PlazaFilter(),
     val isCheckingWeb: Boolean = false,
     val isSyncingGeo: Boolean = false,
@@ -138,18 +142,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val uiState: StateFlow<MainUiState> = combine(dbFlowA, dbFlowB, overlays) { a, b, ov ->
         val latestDate = a.second.firstOrNull { it.isActiveVersion }?.fechaAdjudicacion
-        val filtered = PlazaFilterEngine.filterAndSort(a.third, ov.filter, latestDate)
+        val scopeGroup = a.first.globalSpecialtyScope.groupName
+        val scopedPlazas = if (scopeGroup == null) {
+            a.third
+        } else {
+            a.third.filter { it.plaza.especialidadGrupo == scopeGroup }
+        }
+        val filtered = PlazaFilterEngine.filterAndSort(scopedPlazas, ov.filter, latestDate)
         val summary = StatsCalculator.calculate(filtered)
-        val colegios = buildColegioSummaries(a.third, a.fourth)
+        val colegios = buildColegioSummaries(scopedPlazas, a.fourth)
 
         MainUiState(
             activeTab = ov.activeTab,
             preferences = a.first,
             convocatorias = a.second,
             allPlazas = a.third,
+            scopedPlazas = scopedPlazas,
             filteredPlazas = filtered,
             centros = a.fourth,
             colegios = colegios,
+            historicoInitialTab = ov.historicoInitialTab,
             barriosPolygons = ov.barriosPolygons,
             especialidades = b.first,
             festivos = b.second,
@@ -219,6 +231,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun reloadBarriosPolygons() {
         viewModelScope.launch(Dispatchers.IO) {
             val polys = container.geoSync.loadCachedBarrios()
+            if (polys.isNotEmpty()) {
+                runCatching { container.geoSync.assignBarriosFromCacheIfAvailable() }
+            }
             overlays.update { it.copy(barriosPolygons = polys) }
         }
     }
@@ -235,6 +250,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 syncGeoCatalogs()
             }
         }
+    }
+
+    fun setGlobalSpecialtyScope(scope: GlobalSpecialtyScope) {
+        viewModelScope.launch {
+            container.prefs.update { it.copy(globalSpecialtyScope = scope) }
+            // Clear any conflicting local specialty filter so the Home selector always wins cleanly
+            overlays.update { it.copy(filter = it.filter.copy(specialties = emptySet())) }
+        }
+    }
+
+    fun openPdfArchive() {
+        overlays.update { it.copy(activeTab = AppTab.HISTORICO, historicoInitialTab = 1) }
+    }
+
+    fun setHistoricoTab(tabIndex: Int) {
+        overlays.update { it.copy(historicoInitialTab = tabIndex) }
     }
 
     fun updateFilter(transform: (PlazaFilter) -> PlazaFilter) {
@@ -285,13 +316,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val shouldSpeak = snap.preferences.voiceReplyEnabled
         viewModelScope.launch {
             val contextSnapshot = withContext(Dispatchers.Default) {
-                PlazaDataContextBuilder.buildContextSnapshot(
-                    question = question,
-                    convocatorias = snap.convocatorias,
-                    allPlazas = snap.allPlazas,
-                    colegios = snap.colegios,
-                    centros = snap.centros
-                )
+                val activeScope = snap.preferences.globalSpecialtyScope
+                val basePlazas = if (activeScope == GlobalSpecialtyScope.TODAS) snap.allPlazas else snap.scopedPlazas
+                "FILTRO_GLOBAL_APP_ACTIVO: ${activeScope.fullLabel}\n" +
+                    PlazaDataContextBuilder.buildContextSnapshot(
+                        question = question,
+                        convocatorias = snap.convocatorias,
+                        allPlazas = basePlazas,
+                        colegios = snap.colegios,
+                        centros = snap.centros
+                    )
             }
             val result = aiAssistant.ask(question, contextSnapshot)
             result.fold(
@@ -321,6 +355,85 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             )
+        }
+    }
+
+    fun generateAiDocument(rawRequest: String) {
+        val request = rawRequest.trim()
+        if (request.isEmpty()) return
+        ttsPlayer.stop()
+        overlays.update { it.copy(aiState = AiQueryUiState.Loading(request, isDocument = true)) }
+        val snap = uiState.value
+        viewModelScope.launch {
+            val contextSnapshot = withContext(Dispatchers.Default) {
+                val activeScope = snap.preferences.globalSpecialtyScope
+                "FILTRO_GLOBAL_APP_ACTIVO: ${activeScope.fullLabel} (nota: usa todo el histórico disponible si el usuario pide otra especialidad o compara varias).\n" +
+                    PlazaDataContextBuilder.buildContextSnapshot(
+                        question = request,
+                        convocatorias = snap.convocatorias,
+                        allPlazas = snap.allPlazas,
+                        colegios = snap.colegios,
+                        centros = snap.centros,
+                        forDocument = true
+                    )
+            }
+            val result = aiAssistant.generateDocument(request, contextSnapshot)
+            result.fold(
+                onSuccess = { spec ->
+                    val rendered = withContext(Dispatchers.IO) {
+                        runCatching { com.example.ai.AiDocumentGenerator.renderAll(app, spec) }
+                    }
+                    rendered.fold(
+                        onSuccess = { doc ->
+                            overlays.update {
+                                it.copy(
+                                    aiState = AiQueryUiState.DocumentSuccess(
+                                        question = request,
+                                        spec = doc.spec,
+                                        pdfPath = doc.pdfFile.absolutePath,
+                                        csvPath = doc.csvFile?.absolutePath,
+                                        pageCount = doc.pageCount
+                                    ),
+                                    statusMessage = "Documento PDF creado (${doc.pageCount} pág.)."
+                                )
+                            }
+                        },
+                        onFailure = { renderErr ->
+                            overlays.update {
+                                it.copy(
+                                    aiState = AiQueryUiState.Error(
+                                        question = request,
+                                        message = "No se pudo guardar el archivo PDF: ${renderErr.localizedMessage ?: "error"}."
+                                    )
+                                )
+                            }
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    overlays.update {
+                        it.copy(
+                            aiState = AiQueryUiState.Error(
+                                question = request,
+                                message = err.localizedMessage ?: "No se pudo generar el documento."
+                            )
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun shareAiDocument(path: String, mimeType: String, title: String) {
+        val file = java.io.File(path)
+        if (!file.exists()) {
+            overlays.update { it.copy(statusMessage = "El archivo generado ya no está disponible.") }
+            return
+        }
+        try {
+            container.backupManager.shareFile(file, mimeType, "Compartir $title")
+        } catch (_: Exception) {
+            overlays.update { it.copy(statusMessage = "No se pudo compartir el documento.") }
         }
     }
 
@@ -430,6 +543,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 selectTab(AppTab.MAPA)
                 syncGeoCatalogs()
             }
+            AssistantActionType.CREATE_DOCUMENT -> {
+                val curQ = (overlays.value.aiState as? AiQueryUiState.Success)?.question.orEmpty()
+                val req = action.searchQuery?.takeIf { it.isNotBlank() } ?: curQ
+                if (req.isNotBlank()) generateAiDocument(req)
+            }
         }
     }
 
@@ -441,13 +559,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshScheduleStatus() {
         viewModelScope.launch {
             val prefs = container.prefs.getCurrent()
-            val window = container.holidayManager.evaluateWindow(
+            val rawWindow = container.holidayManager.evaluateWindow(
                 startHour = prefs.activeStartHour,
                 startMinute = prefs.activeStartMinute,
                 endHour = prefs.activeEndHour,
                 endMinute = prefs.activeEndMinute,
                 activeDays = prefs.activeDays
             )
+            val publishedToday = prefs.lastPublishedDateIso == com.example.data.holidays.MadridTime.todayIso()
+            val window = if (publishedToday && rawWindow.inWindow) {
+                rawWindow.copy(
+                    inWindow = false,
+                    reason = "Documento de hoy ya publicado · Búsqueda pausada hasta el próximo lunes o miércoles."
+                )
+            } else {
+                rawWindow
+            }
             val nextLabel = container.holidayManager.formatNextWindowLabel(
                 startHour = prefs.activeStartHour,
                 startMinute = prefs.activeStartMinute,
@@ -495,7 +622,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val outcome = repo.importPdfFromUri(uri)
             val msg = when (outcome) {
                 is SyncCheckOutcome.NewPublication ->
-                    "PDF importado: ${outcome.addedPlazas} plazas (120, 121, 128, 153)."
+                    "PDF importado: ${outcome.addedPlazas} plazas (120, 121, 128, 153, 156)."
                 is SyncCheckOutcome.UpdatedPublication ->
                     "Versión importada: +${outcome.added} nuevas, ${outcome.modified} modificadas."
                 is SyncCheckOutcome.NoChanges -> outcome.message
@@ -515,7 +642,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val outcome = repo.reprocessConvocatoriaFromLocalPdf(convocatoriaId)
             val msg = when (outcome) {
                 is SyncCheckOutcome.NewPublication ->
-                    "Reprocesado completado: ${outcome.addedPlazas} plazas (solo 120, 121, 128, 153)."
+                    "Reprocesado completado: ${outcome.addedPlazas} plazas (solo 120, 121, 128, 153, 156)."
                 is SyncCheckOutcome.Error -> outcome.message
                 else -> "Reprocesado completado."
             }
@@ -527,6 +654,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val res = container.backupManager.openLocalPdf(path)
         if (res.isFailure) {
             overlays.update { it.copy(statusMessage = "No se encontró un visor PDF o el archivo no existe.") }
+        }
+    }
+
+    fun shareLocalPdf(path: String, title: String) {
+        val file = java.io.File(path)
+        if (!file.exists()) {
+            overlays.update { it.copy(statusMessage = "El PDF guardado ya no existe en el dispositivo.") }
+            return
+        }
+        try {
+            container.backupManager.shareFile(file, "application/pdf", "Compartir $title")
+        } catch (_: Exception) {
+            overlays.update { it.copy(statusMessage = "No se pudo compartir el PDF.") }
         }
     }
 

@@ -184,8 +184,12 @@ class MainActivity : ComponentActivity() {
                                 onCheckNow = vm::checkNow,
                                 onImportPdf = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
                                 onOpenTab = vm::selectTab,
+                                onOpenPdfArchive = vm::openPdfArchive,
+                                onSelectGlobalScope = vm::setGlobalSpecialtyScope,
                                 onOpenLocalPdf = vm::openLocalPdf,
                                 onAskAi = vm::askAi,
+                                onGenerateAiDocument = vm::generateAiDocument,
+                                onShareAiDocument = vm::shareAiDocument,
                                 onStartVoiceAsk = {
                                     val voiceIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                                         putExtra(
@@ -234,7 +238,9 @@ class MainActivity : ComponentActivity() {
                             )
                             AppTab.HISTORICO -> HistoricoScreen(
                                 state = state,
+                                onSelectTab = vm::setHistoricoTab,
                                 onOpenLocalPdf = vm::openLocalPdf,
+                                onShareLocalPdf = vm::shareLocalPdf,
                                 onReprocess = vm::reprocessConvocatoria,
                                 onSelectColegio = vm::openColegioHistory
                             )
@@ -260,7 +266,7 @@ class MainActivity : ComponentActivity() {
                 if (selectedColegioCode != null) {
                     val colegioSummary = state.colegios.firstOrNull { it.codigo == selectedColegioCode }
                     if (colegioSummary != null) {
-                        val colegioPlazas = state.allPlazas.filter {
+                        val colegioPlazas = state.scopedPlazas.filter {
                             it.plaza.centroCodigo == selectedColegioCode ||
                                 (it.plaza.centroCodigo.isBlank() && it.plaza.centroNombre == selectedColegioCode)
                         }

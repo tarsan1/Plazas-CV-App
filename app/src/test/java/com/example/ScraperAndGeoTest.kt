@@ -178,22 +178,115 @@ class ScraperAndGeoTest {
     @Test
     fun buildsKeylessFreeMapTileUrlsWithoutApiKey() {
         val idx = org.osmdroid.util.MapTileIndex.getTileIndex(13, 4087, 3117)
-        val pastelUrl = com.example.ui.screens.OSM_PASTEL_SOURCE.getTileURLString(idx)
+        val voyagerUrl = com.example.ui.screens.CARTO_VOYAGER_SOURCE.getTileURLString(idx)
+        val positronUrl = com.example.ui.screens.CARTO_POSITRON_SOURCE.getTileURLString(idx)
         val todoUrl = com.example.ui.screens.IGN_TODO_SOURCE.getTileURLString(idx)
         val pnoaUrl = com.example.ui.screens.IGN_PNOA_SOURCE.getTileURLString(idx)
 
-        assertTrue("Pastel OSM FR must be HTTPS: $pastelUrl", pastelUrl.startsWith("https://"))
-        assertTrue("Pastel OSM FR must be keyless: $pastelUrl", !pastelUrl.contains("key=", ignoreCase = true))
-        assertTrue("Must not reference CARTO: $pastelUrl", !pastelUrl.contains("carto", ignoreCase = true))
+        listOf(voyagerUrl, positronUrl).forEach { url ->
+            assertTrue("CARTO tile URL must be HTTPS: $url", url.startsWith("https://"))
+            assertTrue("CARTO tile URL must be keyless: $url", !url.contains("key=", ignoreCase = true))
+            assertTrue("CARTO tile URL must contain z/x/y: $url", url.contains("/13/4087/3117.png"))
+        }
+        assertTrue(voyagerUrl.contains("/rastertiles/voyager/"))
+        assertTrue(positronUrl.contains("/rastertiles/light_all/"))
 
         listOf(todoUrl, pnoaUrl).forEach { url ->
             assertTrue("Must be HTTPS: $url", url.startsWith("https://www.ign.es/wmts/"))
             assertTrue("Must use standard XYZ matrix: $url", url.contains("TILEMATRIXSET=GoogleMapsCompatible"))
             assertTrue("Must have z/x/y: $url", url.contains("TILEMATRIX=13&TILEROW=3117&TILECOL=4087"))
-            assertTrue("Must not reference CARTO: $url", !url.contains("carto", ignoreCase = true))
             assertTrue("Must not require API key: $url", !url.contains("key=", ignoreCase = true))
         }
         assertTrue(todoUrl.contains("LAYER=IGNBaseTodo"))
         assertTrue(pnoaUrl.contains("LAYER=OI.OrthoimageCoverage"))
+    }
+
+    @Test
+    fun parsesOpenDataSoftV21RecordsJsonWithGeoShapeAndCoddistrit() {
+        val recordsJson = "\uFEFF" + """
+            {
+              "total_count": 2,
+              "results": [
+                {
+                  "coddistrit": "02",
+                  "nombre": "RUZAFA",
+                  "geo_shape": {
+                    "type": "Feature",
+                    "geometry": {
+                      "type": "Polygon",
+                      "coordinates": [[
+                        [-0.3800, 39.4580],
+                        [-0.3650, 39.4580],
+                        [-0.3650, 39.4680],
+                        [-0.3800, 39.4680],
+                        [-0.3800, 39.4580]
+                      ]]
+                    }
+                  }
+                },
+                {
+                  "coddistrit": "19",
+                  "nombre": "LA TORRE",
+                  "geo_shape": {
+                    "type": "Feature",
+                    "geometry": {
+                      "type": "Polygon",
+                      "coordinates": [[
+                        [-0.4000, 39.4200],
+                        [-0.3850, 39.4200],
+                        [-0.3850, 39.4350],
+                        [-0.4000, 39.4350],
+                        [-0.4000, 39.4200]
+                      ]]
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val polygons = geoSync.parseBarriosGeoJson(recordsJson)
+        assertEquals(2, polygons.size)
+        assertEquals("RUZAFA", polygons[0].nombre)
+        assertEquals("L'Eixample", polygons[0].distrito)
+        assertEquals("Pobles del Sud", polygons[1].distrito)
+
+        val urban = polygons.filter {
+            com.example.data.geo.ValenciaGeoCatalog.isUrbanBarrio(it.nombre, it.distrito)
+        }
+        assertEquals(1, urban.size)
+        assertEquals("RUZAFA", urban[0].nombre)
+    }
+
+    @Test
+    fun parsesRemoteFeedJsonAndRejectsUnsafeUrls() {
+        val scraper = GvaScraper()
+        val foundJson = """
+            {
+              "status": "FOUND",
+              "pdfUrl": "https://ceice.gva.es/documents/1/2/261229_pue_prov.pdf",
+              "fileName": "261229_pue_prov.pdf",
+              "anchorText": "Listado provisional de puestos ofertados",
+              "contextDateIso": "2026-12-29",
+              "etag": "\"abc123\"",
+              "contentLength": 45678
+            }
+        """.trimIndent()
+        val foundRes = scraper.parseRemoteFeedJson(foundJson, feedEtag = "\"feed1\"")
+        assertTrue(foundRes is com.example.data.network.RemoteFeedResult.Found)
+        val found = foundRes as com.example.data.network.RemoteFeedResult.Found
+        assertEquals("261229_pue_prov.pdf", found.link.fileName)
+        assertEquals("\"abc123\"", found.etag)
+        assertEquals("\"feed1\"", found.feedEtag)
+        assertEquals(45678L, found.contentLength)
+
+        val notFoundJson = """{ "status": "NOT_FOUND", "reason": "Sin novedades" }"""
+        assertTrue(scraper.parseRemoteFeedJson(notFoundJson) is com.example.data.network.RemoteFeedResult.NotFound)
+
+        val insecureJson = """{ "status": "FOUND", "pdfUrl": "http://ceice.gva.es/261229_pue_prov.pdf" }"""
+        assertTrue(scraper.parseRemoteFeedJson(insecureJson) is com.example.data.network.RemoteFeedResult.Unavailable)
+
+        val forbiddenJson = """{ "status": "FOUND", "pdfUrl": "https://ceice.gva.es/261229_adj_def.pdf" }"""
+        assertTrue(scraper.parseRemoteFeedJson(forbiddenJson) is com.example.data.network.RemoteFeedResult.Unavailable)
     }
 }

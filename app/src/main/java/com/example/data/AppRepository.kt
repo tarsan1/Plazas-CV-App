@@ -18,6 +18,7 @@ import com.example.data.geo.GeoSyncResult
 import com.example.data.holidays.HolidayManager
 import com.example.data.holidays.MadridTime
 import com.example.data.network.GvaScraper
+import com.example.data.network.RemoteFeedResult
 import com.example.data.network.ScrapeDiscoveryResult
 import com.example.data.notifications.NotificationHelper
 import com.example.data.pdf.GvaPdfExtractor
@@ -60,23 +61,9 @@ class AppRepository(
         val settings = prefs.getCurrent()
 
         if (!bypassSchedule) {
-            if (!settings.monitoringEnabled) {
-                logCheck(trigger, "FUERA_DE_HORARIO", null, null, "Monitorización desactivada.", start)
-                return@withContext SyncCheckOutcome.Skipped("Monitorización automática desactivada.")
-            }
-            val window = holidayManager.evaluateWindow(
-                epochMillis = start,
-                startHour = settings.activeStartHour,
-                startMinute = settings.activeStartMinute,
-                endHour = settings.activeEndHour,
-                endMinute = settings.activeEndMinute,
-                activeDays = settings.activeDays
-            )
-            if (!window.inWindow) {
-                val resCode = if (window.isHoliday) "FESTIVO" else "FUERA_DE_HORARIO"
-                logCheck(trigger, resCode, null, null, window.reason, start)
-                return@withContext SyncCheckOutcome.Skipped(window.reason)
-            }
+            val msg = "La comprobación automática cada 30 min se realiza únicamente en servidores externos (GitHub Actions), sin usar tus datos móviles ni tu Wi-Fi."
+            logCheck(trigger, "SOLO_SERVIDOR_EXTERNO", null, null, msg, start)
+            return@withContext SyncCheckOutcome.Skipped(msg)
         }
 
         if (!isNetworkAvailable(settings.wifiOnly)) {
@@ -85,7 +72,33 @@ class AppRepository(
             return@withContext SyncCheckOutcome.Skipped(msg)
         }
 
-        val discovery = scraper.discoverOfficialPdfLink()
+        var discoveredFromFeed: RemoteFeedResult.Found? = null
+        if (settings.useServerFeed) {
+            when (val feed = scraper.checkRemoteFeed(previousEtag = settings.serverFeedEtag)) {
+                is RemoteFeedResult.NotModified -> {
+                    logCheck(trigger, "SIN_CAMBIOS_SERVIDOR", 304, null, "Sin novedades en el servidor (HTTP 304).", start)
+                    return@withContext SyncCheckOutcome.NoChanges("Sin publicaciones nuevas (comprobado en servidor).")
+                }
+                is RemoteFeedResult.NotFound -> {
+                    feed.feedEtag?.let { et -> prefs.update { it.copy(serverFeedEtag = et) } }
+                    logCheck(trigger, "SIN_CAMBIOS_SERVIDOR", 200, null, feed.reason, start)
+                    return@withContext SyncCheckOutcome.NoChanges(feed.reason)
+                }
+                is RemoteFeedResult.Found -> {
+                    discoveredFromFeed = feed
+                }
+                is RemoteFeedResult.Unavailable -> {
+                    // Only reached on an explicit manual tap ("Comprobar ahora") if the server feed isn't live yet.
+                }
+            }
+        }
+
+        val discovery: ScrapeDiscoveryResult = if (discoveredFromFeed != null) {
+            ScrapeDiscoveryResult.Found(discoveredFromFeed.link, 200)
+        } else {
+            scraper.discoverOfficialPdfLink()
+        }
+
         when (discovery) {
             is ScrapeDiscoveryResult.NotFound -> {
                 logCheck(trigger, "ENLACE_NO_ENCONTRADO", discovery.httpStatus, null, discovery.reason, start)
@@ -102,15 +115,29 @@ class AppRepository(
             is ScrapeDiscoveryResult.Found -> {
                 consecutiveErrors = 0
                 val link = discovery.link
-                val head = scraper.headCheckPdf(link.url)
+                val headEtag: String?
+                val headLastMod: String?
+                val headLen: Long
+                if (discoveredFromFeed != null) {
+                    headEtag = discoveredFromFeed.etag
+                    headLastMod = discoveredFromFeed.lastModified
+                    headLen = discoveredFromFeed.contentLength
+                } else {
+                    val head = scraper.headCheckPdf(link.url)
+                    headEtag = head.etag
+                    headLastMod = head.lastModified
+                    headLen = head.contentLength
+                }
                 val latest = database.convocatoriaDao().getLatestActive()
 
                 if (latest != null && latest.pdfUrl == link.url) {
-                    val sameEtag = !head.etag.isNullOrBlank() && head.etag == latest.etag
-                    val sameLastMod = !head.lastModified.isNullOrBlank() && head.lastModified == latest.lastModifiedHeader
-                    val sameLen = head.contentLength > 0 && head.contentLength == latest.pdfFileSize
+                    val sameEtag = !headEtag.isNullOrBlank() && headEtag == latest.etag
+                    val sameLastMod = !headLastMod.isNullOrBlank() && headLastMod == latest.lastModifiedHeader
+                    val sameLen = headLen > 0 && headLen == latest.pdfFileSize
                     if (sameEtag || (sameLastMod && sameLen)) {
-                        logCheck(trigger, "SIN_CAMBIOS", discovery.httpStatus, link.url, "Sin cambios respecto a ${MadridTime.formatDisplayDate(latest.fechaAdjudicacion)}.", start)
+                        discoveredFromFeed?.feedEtag?.let { et -> prefs.update { it.copy(serverFeedEtag = et) } }
+                        val code = if (discoveredFromFeed != null) "SIN_CAMBIOS_SERVIDOR" else "SIN_CAMBIOS"
+                        logCheck(trigger, code, discovery.httpStatus, link.url, "Sin cambios respecto a ${MadridTime.formatDisplayDate(latest.fechaAdjudicacion)}.", start)
                         return@withContext SyncCheckOutcome.NoChanges("Sin publicaciones nuevas (última: ${MadridTime.formatDisplayDate(latest.fechaAdjudicacion)}).")
                     }
                 }
@@ -127,6 +154,7 @@ class AppRepository(
                 val existingBySha = database.convocatoriaDao().getBySha256(sha)
                 if (existingBySha != null) {
                     dl.file.delete()
+                    discoveredFromFeed?.feedEtag?.let { et -> prefs.update { it.copy(serverFeedEtag = et) } }
                     val msg = "PDF ya archivado (${MadridTime.formatDisplayDate(existingBySha.fechaAdjudicacion)})."
                     logCheck(trigger, "SIN_CAMBIOS", dl.httpStatus, link.url, msg, start)
                     return@withContext SyncCheckOutcome.NoChanges(msg)
@@ -136,12 +164,13 @@ class AppRepository(
                     sourceFile = dl.file,
                     sourceType = if (trigger == "MANUAL") "WEB_MANUAL" else "WEB_AUTO",
                     pdfUrl = link.url,
-                    etag = dl.etag ?: head.etag,
-                    lastModified = dl.lastModified ?: head.lastModified,
+                    etag = dl.etag ?: headEtag,
+                    lastModified = dl.lastModified ?: headLastMod,
                     trigger = trigger,
                     startMillis = start,
                     httpStatus = dl.httpStatus
                 )
+                discoveredFromFeed?.feedEtag?.let { et -> prefs.update { it.copy(serverFeedEtag = et) } }
                 dl.file.delete()
                 outcome
             }
@@ -202,8 +231,22 @@ class AppRepository(
             return SyncCheckOutcome.Error(result.message)
         }
         val ok = result as PdfExtractionResult.Success
+        val pagesWithMatches = ok.targetPlazas.map { it.pdfPage }.filter { it >= 1 }.distinct().sorted()
         val archiveFile = File(pdfArchiveDir, "${ok.fechaAdjudicacion}_${ok.sha256.take(10)}.pdf")
-        sourceFile.copyTo(archiveFile, overwrite = true)
+        val trimmedPageCount = if (pagesWithMatches.isNotEmpty()) {
+            try {
+                GvaPdfExtractor.saveTrimmedPdf(sourceFile, archiveFile, pagesWithMatches)
+            } catch (_: Exception) {
+                // Safe fallback: if PDFBox fails to rewrite, keep nothing rather than bloating silently
+                archiveFile.delete()
+                0
+            }
+        } else {
+            archiveFile.delete()
+            0
+        }
+        val savedLocalPath = if (trimmedPageCount > 0 && archiveFile.exists()) archiveFile.absolutePath else ""
+        val savedFileSize = if (trimmedPageCount > 0 && archiveFile.exists()) archiveFile.length() else 0L
 
         val previousVersions = database.convocatoriaDao().getByFecha(ok.fechaAdjudicacion)
         val versionNumber = (previousVersions.maxOfOrNull { it.versionNumber } ?: 0) + 1
@@ -226,9 +269,9 @@ class AppRepository(
             titulo = ok.titulo,
             pdfUrl = pdfUrl,
             pdfSha256 = ok.sha256,
-            pdfLocalPath = archiveFile.absolutePath,
-            pdfFileSize = archiveFile.length(),
-            pdfPageCount = ok.pageCount,
+            pdfLocalPath = savedLocalPath,
+            pdfFileSize = savedFileSize,
+            pdfPageCount = trimmedPageCount,
             versionNumber = versionNumber,
             isActiveVersion = true,
             source = sourceType,
@@ -325,7 +368,13 @@ class AppRepository(
         // Assign València barrios if GeoJSON cache already exists
         geoSync.assignBarriosFromCacheIfAvailable()
 
-        // Notify if matching specialties exist
+        // Stop further automatic checks for today once a new web document is published
+        if (sourceType == "WEB_AUTO" || sourceType == "WEB_MANUAL") {
+            val todayIso = MadridTime.todayIso()
+            prefs.update { it.copy(lastPublishedDateIso = todayIso) }
+        }
+
+        // Notify if matching specialties exist (ONLY when a document is actually published)
         val settings = prefs.getCurrent()
         val countsByGroup = ok.targetPlazas.groupingBy { it.especialidadGrupo }.eachCount()
         if (sourceType != "IMPORT_LOCAL" && (!isUpdateVersion || settings.notifyOnUpdatedVersion)) {
@@ -368,6 +417,26 @@ class AppRepository(
             return@withContext SyncCheckOutcome.Error(result.message)
         }
         val ok = result as PdfExtractionResult.Success
+        val pagesToKeep = ok.targetPlazas.map { it.pdfPage }.filter { it >= 1 }.distinct().sorted()
+        var finalPath = conv.pdfLocalPath
+        var finalSize = conv.pdfFileSize
+        var finalPageCount = conv.pdfPageCount
+        if (pagesToKeep.isNotEmpty() && pagesToKeep.size < ok.pageCount) {
+            val tmpTrimmed = File(pdfArchiveDir, "trim_${System.currentTimeMillis()}.pdf")
+            val kept = try {
+                GvaPdfExtractor.saveTrimmedPdf(file, tmpTrimmed, pagesToKeep)
+            } catch (_: Exception) {
+                tmpTrimmed.delete()
+                0
+            }
+            if (kept > 0 && tmpTrimmed.exists()) {
+                tmpTrimmed.copyTo(file, overwrite = true)
+                tmpTrimmed.delete()
+                finalPath = file.absolutePath
+                finalSize = file.length()
+                finalPageCount = kept
+            }
+        }
         database.plazaDao().deleteByConvocatoria(conv.id)
         val entities = ok.targetPlazas.map { p ->
             PlazaEntity(
@@ -401,7 +470,10 @@ class AppRepository(
             entities.chunked(300).forEach { database.plazaDao().insertAll(it) }
         }
         val updated = conv.copy(
-            totalRowsInPdf = ok.totalRowsDetected,
+            pdfLocalPath = finalPath,
+            pdfFileSize = finalSize,
+            pdfPageCount = finalPageCount,
+            totalRowsInPdf = maxOf(conv.totalRowsInPdf, ok.totalRowsDetected),
             matchingRowsExtracted = entities.size,
             processedAtMillis = System.currentTimeMillis()
         )

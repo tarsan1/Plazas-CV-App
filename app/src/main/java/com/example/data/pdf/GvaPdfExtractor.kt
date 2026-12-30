@@ -178,6 +178,7 @@ class GvaPdfExtractor(private val context: Context? = null) {
             var lastActivePlazaIndex = -1
             var pendingItinerantes = mutableListOf<ItineranteCentro>()
             var pendingObs = StringBuilder()
+            var pendingReqLing = StringBuilder()
 
             fun flushActiveExtras() {
                 if (lastActivePlazaIndex >= 0 && lastActivePlazaIndex < extractedPlazas.size) {
@@ -191,21 +192,32 @@ class GvaPdfExtractor(private val context: Context? = null) {
                         }
                     }.replace(Regex("""\s+"""), " ").trim()
 
+                    val mergedReq = buildString {
+                        if (prev.reqLing.isNotBlank()) append(prev.reqLing)
+                        val extra = pendingReqLing.toString().trim()
+                        if (extra.isNotBlank()) {
+                            if (isNotEmpty()) append(" ")
+                            append(extra)
+                        }
+                    }.replace(Regex("""\s+"""), " ").trim()
+
                     val mergedItis = if (pendingItinerantes.isNotEmpty()) {
                         prev.itineranteCentros + pendingItinerantes
                     } else {
                         prev.itineranteCentros
                     }
 
-                    if (mergedObs != prev.observaciones || mergedItis.size != prev.itineranteCentros.size) {
+                    if (mergedObs != prev.observaciones || mergedReq != prev.reqLing || mergedItis.size != prev.itineranteCentros.size) {
                         extractedPlazas[lastActivePlazaIndex] = prev.copy(
                             observaciones = mergedObs,
+                            reqLing = mergedReq,
                             itineranteCentros = mergedItis,
                             itinerante = prev.itinerante || mergedItis.isNotEmpty()
                         )
                     }
                 }
                 pendingObs = StringBuilder()
+                pendingReqLing = StringBuilder()
                 pendingItinerantes = mutableListOf()
             }
 
@@ -224,8 +236,12 @@ class GvaPdfExtractor(private val context: Context? = null) {
                     pageLines = mutableListOf()
                     currentChunks.clear()
                     currentY = Float.NaN
-                    val w = page?.cropBox?.width ?: page?.mediaBox?.width ?: 841.9f
-                    currentPageWidth = if (w > 1f) w else 841.9f
+                    val box = page?.cropBox ?: page?.mediaBox
+                    val rawW = box?.width ?: 841.9f
+                    val rawH = box?.height ?: 595.3f
+                    val rot = ((page?.rotation ?: 0) % 360 + 360) % 360
+                    val effectiveW = if (rot == 90 || rot == 270) rawH else rawW
+                    currentPageWidth = if (effectiveW > 1f) effectiveW else 841.9f
                 }
 
                 override fun writeString(text: String?, textPositions: MutableList<TextPosition>?) {
@@ -481,9 +497,13 @@ class GvaPdfExtractor(private val context: Context? = null) {
                         )
                         lastActivePlazaIndex = extractedPlazas.lastIndex
                     } else if (lastActivePlazaIndex >= 0) {
+                        if (reqStr.isNotBlank() && cleanCentro.isBlank() && resolvedLloc.isBlank() && tipoStr.isBlank()) {
+                            if (pendingReqLing.isNotEmpty()) pendingReqLing.append(' ')
+                            pendingReqLing.append(reqStr.trim())
+                        }
                         val obsContinuation = buildString {
                             if (obsStr.isNotBlank()) append(obsStr)
-                            else if (cleanCentro.isBlank() && resolvedLloc.isBlank() && tipoStr.isBlank()) {
+                            else if (reqStr.isBlank() && cleanCentro.isBlank() && resolvedLloc.isBlank() && tipoStr.isBlank()) {
                                 append(fullText)
                             }
                         }.trim()
@@ -594,6 +614,35 @@ class GvaPdfExtractor(private val context: Context? = null) {
             val prefix = cleanLloc.substring(0, anyLloc.range.first).trim()
             val restoredCentro = if (prefix.isEmpty()) cleanCentro else "$cleanCentro $prefix"
             return restoredCentro.trim() to anyLloc.groupValues[1]
+        }
+        // Recover 6-digit LLOC interleaved with overflowing letters from a clipped center name
+        // (e.g. "H9U0E2L9A90" or "E9R1R83A7N1I" seen in official GVA PDFs where PDFBox sorts glyphs by X)
+        val combinedTail = cleanLloc.replace(" ", "")
+        if (combinedTail.length in 7..40) {
+            val digitsOnly = combinedTail.filter { it.isDigit() }
+            if (digitsOnly.length == 6 && combinedTail.any { it.isLetter() }) {
+                val lettersOnly = combinedTail.filter { it.isLetter() }
+                val restoredCentro = if (cleanCentro.isEmpty()) lettersOnly else "$cleanCentro$lettersOnly"
+                return restoredCentro.trim() to digitsOnly
+            }
+        }
+        // Also handle cases where digits are split across the end of bCentro and bLloc (even across spaces in long multi-word names)
+        val combinedAll = "$cleanCentro $cleanLloc".trim()
+        val afterCenterCode = Regex("""^(.+?\s*-\s*\d{8}\s*-\s*)(.+)$""").find(combinedAll)
+        if (afterCenterCode != null) {
+            val head = afterCenterCode.groupValues[1]
+            val nameAndLloc = afterCenterCode.groupValues[2]
+            val digitSpan = Regex("""\S*\d(?:\S*\s+){0,3}\S*\d\S*""").findAll(nameAndLloc).lastOrNull()
+            if (digitSpan != null) {
+                val spanText = digitSpan.value
+                val digitsOnly = spanText.filter { it.isDigit() }
+                if (digitsOnly.length == 6) {
+                    val lettersOnly = spanText.replace(Regex("""\d"""), "").replace(Regex("""\s+"""), " ")
+                    val restoredName = (nameAndLloc.substring(0, digitSpan.range.first) + lettersOnly + nameAndLloc.substring(digitSpan.range.last + 1))
+                        .replace(Regex("""\s+"""), " ").trim()
+                    return (head + restoredName).trim() to digitsOnly
+                }
+            }
         }
         return cleanCentro to cleanLloc
     }
@@ -763,6 +812,37 @@ class GvaPdfExtractor(private val context: Context? = null) {
                 }
             } catch (_: Exception) {
                 emptyList()
+            }
+        }
+
+        /**
+         * Creates a new PDF containing ONLY the distinct 1-based page numbers provided,
+         * discarding all pages that do not contain any of the target specialties.
+         * Returns the number of pages saved (0 if [keepPagesOneBased] is empty or invalid).
+         */
+        fun saveTrimmedPdf(
+            sourceFile: File,
+            targetFile: File,
+            keepPagesOneBased: Collection<Int>
+        ): Int {
+            val pagesToKeep = keepPagesOneBased.filter { it >= 1 }.distinct().sorted()
+            if (pagesToKeep.isEmpty() || !sourceFile.exists() || sourceFile.length() == 0L) {
+                return 0
+            }
+            targetFile.parentFile?.mkdirs()
+            PDDocument.load(sourceFile).use { src ->
+                val maxPage = src.numberOfPages
+                val validPages = pagesToKeep.filter { it in 1..maxPage }
+                if (validPages.isEmpty()) return 0
+                PDDocument().use { dst ->
+                    validPages.forEach { pageNum ->
+                        val imported = dst.importPage(src.getPage(pageNum - 1))
+                        // Ensure original page rotation is preserved faithfully
+                        imported.rotation = src.getPage(pageNum - 1).rotation
+                    }
+                    dst.save(targetFile)
+                    return validPages.size
+                }
             }
         }
     }

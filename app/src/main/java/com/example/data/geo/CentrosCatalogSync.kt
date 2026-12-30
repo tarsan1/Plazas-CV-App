@@ -101,15 +101,17 @@ class CentrosCatalogSync(
                 val coords = geocodeViaNominatim(centro)
                 if (coords != null) {
                     val isVal = isValenciaCapital(centro.localidad)
-                    val barrioMatch = if (isVal && barrios.isNotEmpty()) {
+                    val rawMatch = if (isVal && barrios.isNotEmpty()) {
                         findBarrioForPoint(coords.second, coords.first, barrios)
                     } else null
+                    val barrioMatch = rawMatch?.takeIf { ValenciaGeoCatalog.isUrbanBarrio(it.first, it.second) }
+                    val barrioLabel = barrioMatch?.let { ValenciaGeoCatalog.canonicalUrbanBarrioLabel(it.first) ?: it.first }
                     nomModified.add(
                         centro.copy(
                             latitud = coords.first,
                             longitud = coords.second,
                             geoSource = "OSM_NOMINATIM",
-                            barrioValencia = if (centro.barrioSource == "MANUAL") centro.barrioValencia else (barrioMatch?.first ?: centro.barrioValencia),
+                            barrioValencia = if (centro.barrioSource == "MANUAL") centro.barrioValencia else (barrioLabel ?: centro.barrioValencia),
                             distritoValencia = if (centro.barrioSource == "MANUAL") centro.distritoValencia else (barrioMatch?.second ?: centro.distritoValencia),
                             barrioSource = if (centro.barrioSource == "MANUAL") "MANUAL" else if (barrioMatch != null) "AJUNTAMENT_GEOJSON" else centro.barrioSource,
                             updatedAtMillis = System.currentTimeMillis()
@@ -209,16 +211,19 @@ class CentrosCatalogSync(
             }
             val effLat = row.lat ?: prev?.latitud
             val effLon = row.lon ?: prev?.longitud
-            val isValencia = isValenciaCapital(row.localidad.ifBlank { prev?.localidad.orEmpty() }) ||
-                (effLat != null && effLon != null && effLat in 39.25..39.60 && effLon in -0.52..-0.28)
-            val barrioMatch = if (isValencia && effLat != null && effLon != null && barrios.isNotEmpty()) {
+            val effLoc = prev?.localidad?.ifBlank { row.localidad } ?: row.localidad
+            val isValencia = isValenciaCapital(effLoc)
+            val rawMatch = if (isValencia && effLat != null && effLon != null && barrios.isNotEmpty()) {
                 findBarrioForPoint(effLon, effLat, barrios)
             } else null
+            val barrioMatch = rawMatch?.takeIf { ValenciaGeoCatalog.isUrbanBarrio(it.first, it.second) }
+            val barrioLabel = barrioMatch?.let { ValenciaGeoCatalog.canonicalUrbanBarrioLabel(it.first) ?: it.first }
+            val keepManual = prev?.barrioSource == "MANUAL"
 
             val updatedEntity = CentroEntity(
                 codigo = row.codigo,
                 nombre = prev?.nombre?.ifBlank { row.nombre } ?: row.nombre,
-                localidad = prev?.localidad?.ifBlank { row.localidad } ?: row.localidad,
+                localidad = effLoc,
                 pedania = prev?.pedania.orEmpty(),
                 provincia = prev?.provincia?.ifBlank { row.provincia } ?: row.provincia,
                 direccion = row.direccion.ifBlank { prev?.direccion.orEmpty() },
@@ -227,9 +232,24 @@ class CentrosCatalogSync(
                 longitud = effLon,
                 geoSource = if (row.lat != null && row.lon != null) sourceTag else (prev?.geoSource ?: "PENDIENTE"),
                 geoLockedByUser = false,
-                barrioValencia = if (prev?.barrioSource == "MANUAL") prev.barrioValencia else (barrioMatch?.first ?: prev?.barrioValencia),
-                distritoValencia = if (prev?.barrioSource == "MANUAL") prev.distritoValencia else (barrioMatch?.second ?: prev?.distritoValencia),
-                barrioSource = if (prev?.barrioSource == "MANUAL") "MANUAL" else if (barrioMatch != null) "AJUNTAMENT_GEOJSON" else (prev?.barrioSource ?: "PENDIENTE"),
+                barrioValencia = when {
+                    keepManual -> prev?.barrioValencia
+                    !isValencia -> null
+                    barrioLabel != null -> barrioLabel
+                    else -> prev?.barrioValencia?.takeIf { ValenciaGeoCatalog.isUrbanBarrio(it) }
+                },
+                distritoValencia = when {
+                    keepManual -> prev?.distritoValencia
+                    !isValencia -> null
+                    barrioMatch != null -> barrioMatch.second
+                    else -> prev?.distritoValencia
+                },
+                barrioSource = when {
+                    keepManual -> "MANUAL"
+                    !isValencia -> "PENDIENTE"
+                    barrioMatch != null -> "AJUNTAMENT_GEOJSON"
+                    else -> prev?.barrioSource ?: "PENDIENTE"
+                },
                 updatedAtMillis = now
             )
             existingMap[row.codigo] = updatedEntity
@@ -275,14 +295,29 @@ class CentrosCatalogSync(
     suspend fun syncValenciaBarriosGeoJson(): GeoSyncResult {
         val candidates = listOf(
             VALENCIA_BARRIOS_GEOJSON_URL,
-            "https://valencia.opendatasoft.com/api/explore/v2.1/catalog/datasets/barris/exports/geojson"
+            "https://valencia.opendatasoft.com/api/explore/v2.1/catalog/datasets/barrios/exports/geojson?lang=es&timezone=Europe%2FMadrid",
+            "https://valencia.opendatasoft.com/api/explore/v2.1/catalog/datasets/barris-barrios/records?limit=100",
+            "https://valencia.opendatasoft.com/api/explore/v2.1/catalog/datasets/barrios/records?limit=100",
+            "https://valencia.opendatasoft.com/api/explore/v2.1/catalog/datasets/barris/exports/geojson?lang=es&timezone=Europe%2FMadrid"
         )
+        var lastError = ""
         for (url in candidates) {
-            val geoJson = fetchText(url) ?: continue
-            val polygons = parseBarriosGeoJson(geoJson)
+            val (text, error) = fetchTextWithStatus(url)
+            if (text == null) {
+                if (!error.isNullOrBlank()) lastError = error
+                continue
+            }
+            val polygons = parseBarriosGeoJson(text)
             if (polygons.isNotEmpty()) {
-                barriosCacheFile.writeText(geoJson)
-                return applyBarriosToCenters(polygons)
+                val urbanOnly = polygons.filter { ValenciaGeoCatalog.isUrbanBarrio(it.nombre, it.distrito) }
+                if (urbanOnly.isNotEmpty()) {
+                    runCatching { barriosCacheFile.writeText(text) }
+                    return applyBarriosToCenters(urbanOnly)
+                } else {
+                    lastError = "Sin barrios urbanos reconocidos en el archivo."
+                }
+            } else {
+                lastError = "Respuesta recibida pero sin polígonos válidos."
             }
         }
         return GeoSyncResult(
@@ -290,7 +325,7 @@ class CentrosCatalogSync(
             updatedCount = 0,
             skippedManualCount = 0,
             totalProcessed = 0,
-            message = "No se pudo descargar el GeoJSON de barrios de València."
+            message = "No se pudieron cargar los barrios de València${if (lastError.isNotBlank()) " ($lastError)" else ""}."
         )
     }
 
@@ -313,39 +348,84 @@ class CentrosCatalogSync(
             }
             val lat = c.latitud ?: continue
             val lon = c.longitud ?: continue
-            if (!isValenciaCapital(c.localidad) && !(lat in 39.25..39.60 && lon in -0.52..-0.28)) continue
+            // Strictly assign València barrios ONLY to centers located in València capital (never nearby towns!)
+            if (!isValenciaCapital(c.localidad)) {
+                if (!c.barrioValencia.isNullOrBlank() || !c.distritoValencia.isNullOrBlank()) {
+                    modified.add(
+                        c.copy(
+                            barrioValencia = null,
+                            distritoValencia = null,
+                            barrioSource = "PENDIENTE",
+                            updatedAtMillis = System.currentTimeMillis()
+                        )
+                    )
+                }
+                continue
+            }
 
             val match = findBarrioForPoint(lon, lat, polygons)
-            if (match != null && (match.first != c.barrioValencia || match.second != c.distritoValencia)) {
+            val isUrban = match != null && ValenciaGeoCatalog.isUrbanBarrio(match.first, match.second)
+            val newBarrio = if (isUrban) {
+                ValenciaGeoCatalog.canonicalUrbanBarrioLabel(match!!.first) ?: match.first
+            } else null
+            val newDistrito = if (isUrban) match!!.second else null
+
+            if (newBarrio != c.barrioValencia || newDistrito != c.distritoValencia) {
                 modified.add(
                     c.copy(
-                        barrioValencia = match.first,
-                        distritoValencia = match.second,
-                        barrioSource = "AJUNTAMENT_GEOJSON",
+                        barrioValencia = newBarrio,
+                        distritoValencia = newDistrito,
+                        barrioSource = if (newBarrio != null) "AJUNTAMENT_GEOJSON" else "PENDIENTE",
                         updatedAtMillis = System.currentTimeMillis()
                     )
                 )
-                updated++
+                if (newBarrio != null) updated++
             }
         }
         if (modified.isNotEmpty()) {
             centroDao.upsertAll(modified)
         }
+        val urbanCount = polygons.count { ValenciaGeoCatalog.isUrbanBarrio(it.nombre, it.distrito) }
         return GeoSyncResult(
             success = true,
             updatedCount = updated,
             skippedManualCount = skippedManual,
-            totalProcessed = polygons.size,
-            message = "Barrios de València (${polygons.size} polígonos): $updated asignados."
+            totalProcessed = urbanCount,
+            message = "Barrios urbanos de València ($urbanCount): $updated asignados."
         )
     }
 
     fun loadCachedBarrios(): List<BarrioPolygon> {
         return try {
-            if (!barriosCacheFile.exists()) emptyList()
-            else parseBarriosGeoJson(barriosCacheFile.readText())
+            if (!barriosCacheFile.exists()) return emptyList()
+            val parsed = parseBarriosGeoJson(barriosCacheFile.readText())
+            if (parsed.isEmpty()) {
+                barriosCacheFile.delete()
+                emptyList()
+            } else {
+                parsed.filter { ValenciaGeoCatalog.isUrbanBarrio(it.nombre, it.distrito) }
+            }
         } catch (_: Exception) {
+            runCatching { barriosCacheFile.delete() }
             emptyList()
+        }
+    }
+
+    private fun fetchTextWithStatus(url: String): Pair<String?, String?> {
+        return try {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "PlazasDocentesCV-Android/1.0 (uso personal educativo)")
+                .header("Accept", "application/geo+json, application/json, */*")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null to "HTTP ${resp.code}"
+                val bytes = resp.body?.bytes() ?: return null to "Respuesta vacía"
+                val charset = resp.body?.contentType()?.charset(Charsets.UTF_8) ?: detectCharset(bytes)
+                String(bytes, charset) to null
+            }
+        } catch (e: Exception) {
+            null to (e.localizedMessage ?: "error de conexión")
         }
     }
 
@@ -502,57 +582,84 @@ class CentrosCatalogSync(
 
     internal fun parseBarriosGeoJson(jsonText: String): List<BarrioPolygon> {
         return try {
-            val root = JSONObject(jsonText)
-            val features = root.optJSONArray("features") ?: return emptyList()
+            val cleaned = jsonText.trim().removePrefix("\uFEFF")
+            if (!cleaned.startsWith("{")) return emptyList()
+            val root = JSONObject(cleaned)
             val result = mutableListOf<BarrioPolygon>()
 
-            for (i in 0 until features.length()) {
-                val f = features.optJSONObject(i) ?: continue
-                val props = f.optJSONObject("properties") ?: continue
-                val geom = f.optJSONObject("geometry") ?: continue
-
-                val nombre = props.optString("nombre").ifBlank {
-                    props.optString("nom").ifBlank {
-                        props.optString("barri").ifBlank {
-                            props.optString("BARRIO")
-                        }
-                    }
-                }.trim()
-                if (nombre.isBlank()) continue
-
-                val distrito = props.optString("nomdistrit").ifBlank {
-                    props.optString("nom_districte").ifBlank {
-                        props.optString("distrito").ifBlank {
-                            props.optString("districte").ifBlank {
-                                props.optString("coddistrit").ifBlank {
-                                    props.optString("DISTRITO")
-                                }
-                            }
-                        }
-                    }
-                }.trim()
-
-                val type = geom.optString("type")
-                val coords = geom.optJSONArray("coordinates") ?: continue
-                val rings = mutableListOf<List<Pair<Double, Double>>>()
-
-                when (type) {
-                    "Polygon" -> extractPolygonRings(coords, rings)
-                    "MultiPolygon" -> {
-                        for (p in 0 until coords.length()) {
-                            val poly = coords.optJSONArray(p) ?: continue
-                            extractPolygonRings(poly, rings)
-                        }
-                    }
+            // Case 1: Standard GeoJSON FeatureCollection
+            val features = root.optJSONArray("features")
+            if (features != null) {
+                for (i in 0 until features.length()) {
+                    val f = features.optJSONObject(i) ?: continue
+                    val props = f.optJSONObject("properties") ?: continue
+                    val geom = f.optJSONObject("geometry") ?: continue
+                    addBarrioPolygonFromPropsAndGeom(props, geom, result)
                 }
-                if (rings.isNotEmpty()) {
-                    result.add(BarrioPolygon(nombre, distrito, rings))
+                if (result.isNotEmpty()) return result
+            }
+
+            // Case 2: OpenDataSoft v2.1 /records JSON ({ "results": [ { ..., "geo_shape": { "geometry": ... } } ] })
+            val results = root.optJSONArray("results")
+            if (results != null) {
+                for (i in 0 until results.length()) {
+                    val row = results.optJSONObject(i) ?: continue
+                    val geom = row.optJSONObject("geo_shape")?.optJSONObject("geometry")
+                        ?: row.optJSONObject("geometry")
+                        ?: row.optJSONObject("geo_shape")
+                        ?: continue
+                    addBarrioPolygonFromPropsAndGeom(row, geom, result)
                 }
             }
             result
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    private fun addBarrioPolygonFromPropsAndGeom(
+        props: JSONObject,
+        geom: JSONObject,
+        out: MutableList<BarrioPolygon>
+    ) {
+        val nombre = firstNonBlankProp(
+            props,
+            "nombre", "nom", "barri", "nom_barrio", "nom_barri", "BARRIO", "NOMBRE", "NOM"
+        )
+        if (nombre.isBlank()) return
+
+        val rawDistrito = firstNonBlankProp(
+            props,
+            "nomdistrit", "nom_districte", "nom_distrito", "distrito", "districte", "DISTRITO", "coddistrit", "cod_districte"
+        )
+        val distrito = ValenciaGeoCatalog.DISTRICT_NAMES_BY_CODE[rawDistrito.trim()] ?: rawDistrito
+
+        val type = geom.optString("type")
+        val coords = geom.optJSONArray("coordinates") ?: return
+        val rings = mutableListOf<List<Pair<Double, Double>>>()
+
+        when (type) {
+            "Polygon" -> extractPolygonRings(coords, rings)
+            "MultiPolygon" -> {
+                for (p in 0 until coords.length()) {
+                    val poly = coords.optJSONArray(p) ?: continue
+                    extractPolygonRings(poly, rings)
+                }
+            }
+        }
+        if (rings.isNotEmpty()) {
+            out.add(BarrioPolygon(nombre, distrito, rings))
+        }
+    }
+
+    private fun firstNonBlankProp(obj: JSONObject, vararg keys: String): String {
+        for (k in keys) {
+            if (obj.has(k) && !obj.isNull(k)) {
+                val v = obj.opt(k)?.toString()?.trim().orEmpty()
+                if (v.isNotEmpty() && v != "null") return v
+            }
+        }
+        return ""
     }
 
     private fun extractPolygonRings(polyCoords: JSONArray, out: MutableList<List<Pair<Double, Double>>>) {
@@ -614,16 +721,14 @@ class CentrosCatalogSync(
         return result
     }
 
-    private fun isValenciaCapital(localidad: String): Boolean {
-        val lower = localidad.trim().lowercase(Locale.ROOT)
-        return lower == "valència" || lower == "valencia" || lower.startsWith("valència -") || lower.startsWith("valencia -")
-    }
+    private fun isValenciaCapital(localidad: String): Boolean =
+        ValenciaGeoCatalog.isValenciaCapital(localidad)
 
     companion object {
         const val GVA_ICV_CENTROS_CSV_URL =
             "https://terramapas.icv.gva.es/12_Centros_wfs?request=GetFeature&service=WFS&version=2.0.0&typename=CentrosDocentesRegimen&outputformat=csv"
         const val VALENCIA_BARRIOS_GEOJSON_URL =
-            "https://valencia.opendatasoft.com/api/explore/v2.1/catalog/datasets/barris-barrios/exports/geojson"
+            "https://valencia.opendatasoft.com/api/explore/v2.1/catalog/datasets/barris-barrios/exports/geojson?lang=es&timezone=Europe%2FMadrid"
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)

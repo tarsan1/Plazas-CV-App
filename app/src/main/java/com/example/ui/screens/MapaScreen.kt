@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.LocationOff
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Notes
+import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Sync
@@ -76,7 +77,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -129,6 +133,7 @@ private data class MapFilterState(
     val specialties: Set<String> = emptySet(),
     val tipos: Set<String> = emptySet(),
     val barrios: Set<String> = emptySet(),
+    val localidades: Set<String> = emptySet(),
     val hoursBucket: MapHoursBucket = MapHoursBucket.TODAS,
     val onlyItinerante: Boolean = false,
     val onlySinReqLing: Boolean = false,
@@ -140,6 +145,7 @@ private data class MapFilterState(
             specialties.isNotEmpty(),
             tipos.isNotEmpty(),
             barrios.isNotEmpty(),
+            localidades.isNotEmpty(),
             hoursBucket != MapHoursBucket.TODAS,
             onlyItinerante,
             onlySinReqLing
@@ -196,15 +202,28 @@ internal fun createIgnWmtsTileSource(
     }
 }
 
-internal val OSM_PASTEL_SOURCE = XYTileSource(
-    "OSMFrancePastel",
-    0, 19, 256, ".png",
+internal val CARTO_VOYAGER_SOURCE = XYTileSource(
+    "CartoVoyager",
+    0, 20, 256, ".png",
     arrayOf(
-        "https://a.tile.openstreetmap.fr/osmfr/",
-        "https://b.tile.openstreetmap.fr/osmfr/",
-        "https://c.tile.openstreetmap.fr/osmfr/"
+        "https://a.basemaps.cartocdn.com/rastertiles/voyager/",
+        "https://b.basemaps.cartocdn.com/rastertiles/voyager/",
+        "https://c.basemaps.cartocdn.com/rastertiles/voyager/",
+        "https://d.basemaps.cartocdn.com/rastertiles/voyager/"
     ),
-    "© OpenStreetMap France · © OpenStreetMap contributors"
+    "© OpenStreetMap contributors © CARTO"
+)
+
+internal val CARTO_POSITRON_SOURCE = XYTileSource(
+    "CartoPositron",
+    0, 20, 256, ".png",
+    arrayOf(
+        "https://a.basemaps.cartocdn.com/rastertiles/light_all/",
+        "https://b.basemaps.cartocdn.com/rastertiles/light_all/",
+        "https://c.basemaps.cartocdn.com/rastertiles/light_all/",
+        "https://d.basemaps.cartocdn.com/rastertiles/light_all/"
+    ),
+    "© OpenStreetMap contributors © CARTO"
 )
 
 internal val IGN_TODO_SOURCE: OnlineTileSourceBase = createIgnWmtsTileSource(
@@ -234,34 +253,91 @@ fun MapaScreen(
     modifier: Modifier = Modifier
 ) {
     var mapFilter by remember { mutableStateOf(MapFilterState()) }
-    var baseLayer by remember { mutableStateOf(MapBaseLayer.OSM_STANDARD) }
+    var baseLayer by remember { mutableStateOf(MapBaseLayer.CARTO_VOYAGER) }
     var showBarriosOverlay by remember { mutableStateOf(true) }
     var showPendingList by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
     var showLayersSheet by remember { mutableStateOf(false) }
     var selectedPinCodigo by remember { mutableStateOf<String?>(null) }
 
-    val availableBarrios = remember(state.centros, state.barriosPolygons) {
+    val urbanBarriosPolygons = remember(state.barriosPolygons) {
+        state.barriosPolygons.filter { ValenciaGeoCatalog.isUrbanBarrio(it.nombre, it.distrito) }
+    }
+
+    val availableBarrios = remember(state.centros, urbanBarriosPolygons) {
         ValenciaGeoCatalog.mergeAvailableBarrios(
-            fromCentros = state.centros.mapNotNull { it.barrioValencia?.takeIf { b -> b.isNotBlank() } },
-            fromPolygons = state.barriosPolygons.map { it.nombre }
+            fromCentros = state.centros
+                .filter { ValenciaGeoCatalog.isValenciaCiudadCenter(it.localidad, it.pedania, it.barrioValencia) }
+                .mapNotNull { it.barrioValencia?.takeIf { b -> b.isNotBlank() } },
+            fromPolygons = urbanBarriosPolygons.map { it.nombre }
         )
     }
 
-    val matchingPlazasByCentro = remember(state.allPlazas, mapFilter) {
+    val availablePueblos = remember(state.scopedPlazas) {
+        state.scopedPlazas
+            .mapNotNull { item ->
+                val loc = (item.centro?.localidad?.ifBlank { item.plaza.localidad } ?: item.plaza.localidad).trim()
+                if (loc.isBlank() || ValenciaGeoCatalog.isValenciaCiudadCenter(loc, item.centro?.pedania ?: item.plaza.pedania, item.centro?.barrioValencia)) {
+                    null
+                } else {
+                    loc
+                }
+            }
+            .distinctBy { ValenciaGeoCatalog.normalizeKey(it) }
+            .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { ValenciaGeoCatalog.normalizeKey(it) })
+    }
+
+    val barrioCounts = remember(state.scopedPlazas) {
+        val counts = mutableMapOf<String, Int>()
+        state.scopedPlazas.forEach { item ->
+            val loc = item.centro?.localidad ?: item.plaza.localidad
+            val ped = item.centro?.pedania ?: item.plaza.pedania
+            val barrio = item.centro?.barrioValencia ?: return@forEach
+            if (!ValenciaGeoCatalog.isValenciaCiudadCenter(loc, ped, barrio)) return@forEach
+            if (!ValenciaGeoCatalog.isUrbanBarrio(barrio, item.centro.distritoValencia.orEmpty())) return@forEach
+            val key = ValenciaGeoCatalog.canonicalBarrioKey(barrio)
+            counts[key] = (counts[key] ?: 0) + 1
+        }
+        counts.toMap()
+    }
+
+    val puebloCounts = remember(state.scopedPlazas) {
+        val counts = mutableMapOf<String, Int>()
+        state.scopedPlazas.forEach { item ->
+            val loc = (item.centro?.localidad?.ifBlank { item.plaza.localidad } ?: item.plaza.localidad).trim()
+            if (loc.isBlank() || ValenciaGeoCatalog.isValenciaCiudadCenter(loc, item.centro?.pedania ?: item.plaza.pedania, item.centro?.barrioValencia)) {
+                return@forEach
+            }
+            val key = ValenciaGeoCatalog.normalizeKey(loc)
+            counts[key] = (counts[key] ?: 0) + 1
+        }
+        counts.toMap()
+    }
+
+    val matchingPlazasByCentro = remember(state.scopedPlazas, mapFilter) {
         val q = mapFilter.query.trim().lowercase(Locale.ROOT)
-        state.allPlazas.filter { item ->
+        val selectedPuebloKeys = mapFilter.localidades.map { ValenciaGeoCatalog.normalizeKey(it) }.toSet()
+        state.scopedPlazas.filter { item ->
             val p = item.plaza
             val c = item.centro
+            val effLoc = c?.localidad?.ifBlank { p.localidad } ?: p.localidad
+            val effPed = c?.pedania?.ifBlank { p.pedania } ?: p.pedania
             val cityOk = mapFilter.cities.isEmpty() || mapFilter.cities.any { city ->
-                ValenciaGeoCatalog.matchesCity(c, p.provincia, p.centroCodigo, city)
+                ValenciaGeoCatalog.matchesCity(c, p.provincia, p.centroCodigo, city, effLoc, effPed)
             }
             val specOk = mapFilter.specialties.isEmpty() || p.especialidadGrupo in mapFilter.specialties
             val tipoOk = mapFilter.tipos.isEmpty() || p.tipoPlaza in mapFilter.tipos
             val sustOk = !mapFilter.onlySustituciones || p.esSustitucionConfirmada || p.tipoPlaza != PlazaTypes.VACANTE
             val itOk = !mapFilter.onlyItinerante || p.itinerante
             val reqOk = !mapFilter.onlySinReqLing || p.reqLing.isBlank()
-            val barrioOk = ValenciaGeoCatalog.barrioMatches(c?.barrioValencia, mapFilter.barrios)
+            val barrioOk = mapFilter.barrios.isEmpty() || (
+                ValenciaGeoCatalog.isValenciaCiudadCenter(effLoc, effPed, c?.barrioValencia) &&
+                    ValenciaGeoCatalog.barrioMatches(c?.barrioValencia, mapFilter.barrios)
+                )
+            val puebloOk = selectedPuebloKeys.isEmpty() || (
+                !ValenciaGeoCatalog.isValenciaCiudadCenter(effLoc, effPed, c?.barrioValencia) &&
+                    ValenciaGeoCatalog.normalizeKey(effLoc) in selectedPuebloKeys
+                )
             val hoursOk = when (mapFilter.hoursBucket) {
                 MapHoursBucket.TODAS -> true
                 MapHoursBucket.COMPLETA -> p.horas >= 22.99
@@ -279,7 +355,7 @@ fun MapaScreen(
                 c?.distritoValencia,
                 p.observaciones
             ).any { it.lowercase(Locale.ROOT).contains(q) }
-            cityOk && specOk && tipoOk && sustOk && itOk && reqOk && barrioOk && hoursOk && queryOk
+            cityOk && specOk && tipoOk && sustOk && itOk && reqOk && barrioOk && puebloOk && hoursOk && queryOk
         }.groupBy { it.plaza.centroCodigo }
     }
 
@@ -319,7 +395,7 @@ fun MapaScreen(
     val context = LocalContext.current
     val mapView = remember {
         MapView(context).apply {
-            setTileSource(TileSourceFactory.MAPNIK)
+            setTileSource(CARTO_VOYAGER_SOURCE)
             setMultiTouchControls(true)
             setBuiltInZoomControls(false)
             minZoomLevel = 6.5
@@ -425,8 +501,9 @@ fun MapaScreen(
                 factory = { mapView },
                 update = { mv ->
                     val desiredSource = when (baseLayer) {
+                        MapBaseLayer.CARTO_VOYAGER -> CARTO_VOYAGER_SOURCE
+                        MapBaseLayer.CARTO_POSITRON -> CARTO_POSITRON_SOURCE
                         MapBaseLayer.OSM_STANDARD -> TileSourceFactory.MAPNIK
-                        MapBaseLayer.OSM_PASTEL -> OSM_PASTEL_SOURCE
                         MapBaseLayer.IGN_TODO -> IGN_TODO_SOURCE
                         MapBaseLayer.PNOA_SATELITE -> IGN_PNOA_SOURCE
                     }
@@ -436,15 +513,16 @@ fun MapaScreen(
 
                     mv.overlays.clear()
 
-                    // 1. Optional València neighborhoods polygons
-                    if (showBarriosOverlay && state.barriosPolygons.isNotEmpty()) {
-                        state.barriosPolygons.forEach { barrio ->
-                            val isSelected = ValenciaGeoCatalog.barrioMatches(barrio.nombre, mapFilter.barrios)
+                    // 1. Optional València urban neighborhoods polygons (no pedanías/pueblos)
+                    if (showBarriosOverlay && urbanBarriosPolygons.isNotEmpty()) {
+                        urbanBarriosPolygons.forEach { barrio ->
+                            val canonicalName = ValenciaGeoCatalog.canonicalUrbanBarrioLabel(barrio.nombre) ?: barrio.nombre
+                            val isSelected = ValenciaGeoCatalog.barrioMatches(canonicalName, mapFilter.barrios)
                             barrio.rings.forEach { ring ->
                                 if (ring.size < 3) return@forEach
                                 val poly = Polygon(mv).apply {
                                     points = ring.map { (lon, lat) -> GeoPoint(lat, lon) }
-                                    title = "${barrio.nombre} (${barrio.distrito})"
+                                    title = "$canonicalName (${barrio.distrito})"
                                     fillPaint.color = if (isSelected) {
                                         android.graphics.Color.argb(65, 13, 88, 107)
                                     } else {
@@ -457,19 +535,22 @@ fun MapaScreen(
                                     }
                                     outlinePaint.strokeWidth = if (isSelected) 3.5f else 1.8f
                                     setOnClickListener { _, _, _ ->
-                                        val key = ValenciaGeoCatalog.canonicalBarrioKey(barrio.nombre)
+                                        val key = ValenciaGeoCatalog.canonicalBarrioKey(canonicalName)
                                         val matched = mapFilter.barrios.firstOrNull {
                                             ValenciaGeoCatalog.canonicalBarrioKey(it) == key
                                         }
                                         val nextBarrios = if (matched != null) {
                                             mapFilter.barrios - matched
                                         } else {
-                                            setOf(barrio.nombre)
+                                            setOf(canonicalName)
                                         }
                                         mapFilter = mapFilter.copy(
                                             barrios = nextBarrios,
-                                            cities = if (nextBarrios.isNotEmpty() && mapFilter.cities.isNotEmpty() && CvCityFilter.VALENCIA !in mapFilter.cities) {
-                                                setOf(CvCityFilter.VALENCIA)
+                                            cities = if (nextBarrios.isNotEmpty() && mapFilter.cities.isNotEmpty() &&
+                                                CvCityFilter.VALENCIA_CIUDAD !in mapFilter.cities &&
+                                                CvCityFilter.VALENCIA !in mapFilter.cities
+                                            ) {
+                                                setOf(CvCityFilter.VALENCIA_CIUDAD)
                                             } else {
                                                 mapFilter.cities
                                             }
@@ -513,31 +594,41 @@ fun MapaScreen(
             )
         }
 
-        // Floating Top Controls
+        // Floating Top Controls (Google Maps style)
+        val totalVisiblePlazas = remember(matchingPlazasByCentro) {
+            matchingPlazasByCentro.values.sumOf { it.size }
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.TopCenter)
                 .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Surface(
-                shape = RoundedCornerShape(24.dp),
-                shadowElevation = 4.dp,
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                shape = RoundedCornerShape(999.dp),
+                shadowElevation = 6.dp,
+                color = MaterialTheme.colorScheme.surface,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                        .padding(start = 14.dp, end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    GoogleMapsStylePin(modifier = Modifier.size(24.dp))
                     OutlinedTextField(
                         value = mapFilter.query,
                         onValueChange = { mapFilter = mapFilter.copy(query = it) },
-                        placeholder = { Text("Buscar colegio, barrio…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                        placeholder = {
+                            Text(
+                                "Busca colegio, barrio o pueblo…",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
                         trailingIcon = {
                             if (mapFilter.query.isNotEmpty()) {
                                 IconButton(onClick = { mapFilter = mapFilter.copy(query = "") }) {
@@ -548,7 +639,9 @@ fun MapaScreen(
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = Color.Transparent,
-                            unfocusedBorderColor = Color.Transparent
+                            unfocusedBorderColor = Color.Transparent,
+                            focusedContainerColor = Color.Transparent,
+                            unfocusedContainerColor = Color.Transparent
                         ),
                         modifier = Modifier
                             .weight(1f)
@@ -556,15 +649,14 @@ fun MapaScreen(
                     )
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.padding(end = 8.dp)
+                        color = MaterialTheme.colorScheme.primaryContainer
                     ) {
                         Text(
-                            text = "${clusters.size}/$geolocatedTotal",
+                            text = state.preferences.globalSpecialtyScope.shortLabel,
                             style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                         )
                     }
                 }
@@ -576,59 +668,60 @@ fun MapaScreen(
             ) {
                 item {
                     val activeCount = mapFilter.activeSheetCount
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        shadowElevation = 2.dp,
-                        color = if (activeCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .height(48.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable { showFilterSheet = true }
+                            .clickable(
+                                interactionSource = null,
+                                indication = null,
+                                onClick = { showFilterSheet = true }
+                            )
                             .testTag("map_filter_button")
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            shadowElevation = 3.dp,
+                            color = if (activeCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                            modifier = Modifier
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { showFilterSheet = true }
                         ) {
-                            BadgedBox(
-                                badge = {
-                                    if (activeCount > 0) {
-                                        Badge { Text("$activeCount") }
-                                    }
-                                }
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Icon(
-                                    Icons.Outlined.FilterList,
-                                    contentDescription = "Filtros del mapa",
-                                    tint = if (activeCount > 0) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(18.dp)
+                                BadgedBox(
+                                    badge = {
+                                        if (activeCount > 0) {
+                                            Badge { Text("$activeCount") }
+                                        }
+                                    }
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.FilterList,
+                                        contentDescription = "Filtros del mapa",
+                                        tint = if (activeCount > 0) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Text(
+                                    "Filtros",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (activeCount > 0) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
                                 )
                             }
-                            Text(
-                                "Filtros",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = if (activeCount > 0) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
-                            )
                         }
                     }
-                }
-
-                item {
-                    MapFloatingChip(
-                        label = "Capas",
-                        icon = Icons.Outlined.Layers,
-                        selected = showLayersSheet,
-                        onClick = { showLayersSheet = true },
-                        modifier = Modifier.testTag("map_layers_button")
-                    )
                 }
 
                 CvCityFilter.entries.forEach { city ->
                     item(key = "city_${city.name}") {
                         MapFloatingChip(
                             label = city.label,
-                            icon = Icons.Outlined.MyLocation,
+                            icon = Icons.Outlined.LocationOn,
                             selected = city in mapFilter.cities,
                             onClick = {
                                 showPendingList = false
@@ -665,51 +758,12 @@ fun MapaScreen(
                         )
                     }
                 }
-
-                item {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        shadowElevation = 2.dp,
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        modifier = Modifier
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .clickable(enabled = !state.isSyncingGeo) { onSyncGeo() }
-                            .testTag("sync_geo_button")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            if (state.isSyncingGeo) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                            } else {
-                                Icon(
-                                    Icons.Outlined.Sync,
-                                    contentDescription = "Sincronizar ubicaciones",
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            Text(
-                                text = if (state.isSyncingGeo) "Buscando…" else "Sincronizar",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                            )
-                        }
-                    }
-                }
             }
 
             AnimatedVisibility(visible = state.isSyncingGeo && !state.geoSyncProgress.isNullOrBlank()) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
-                    shadowElevation = 3.dp,
+                    shadowElevation = 4.dp,
                     color = MaterialTheme.colorScheme.primaryContainer,
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -734,25 +788,115 @@ fun MapaScreen(
             }
         }
 
-        // Subtle Legend + Quick Preview Card at Bottom
+        // Upper-right circular Layers button (Google Maps style)
+        if (!showPendingList) {
+            Surface(
+                onClick = { showLayersSheet = true },
+                shape = CircleShape,
+                shadowElevation = 4.dp,
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 132.dp, end = 12.dp)
+                    .size(48.dp)
+                    .testTag("map_layers_button")
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                    Icon(
+                        Icons.Outlined.Layers,
+                        contentDescription = "Capas del mapa",
+                        tint = if (showLayersSheet) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+        }
+
+        // Lower-right circular Recenter + rounded-square primary teal Sync buttons (Google Maps style)
+        if (!showPendingList && selectedCluster == null) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 12.dp, bottom = 104.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Surface(
+                    onClick = {
+                        mapView.controller.animateTo(VALENCIA_CENTER, VALENCIA_DEFAULT_ZOOM, 450L)
+                    },
+                    shape = CircleShape,
+                    shadowElevation = 4.dp,
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("map_recenter_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                        Icon(
+                            Icons.Outlined.MyLocation,
+                            contentDescription = "Centrar en València",
+                            tint = Color(0xFF1A73E8),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = { if (!state.isSyncingGeo) onSyncGeo() },
+                    shape = RoundedCornerShape(16.dp),
+                    shadowElevation = 5.dp,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .size(52.dp)
+                        .testTag("sync_geo_button")
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                        if (state.isSyncingGeo) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.4.dp,
+                                color = MaterialTheme.colorScheme.onPrimary
+                            )
+                        } else {
+                            Icon(
+                                Icons.Outlined.Sync,
+                                contentDescription = "Sincronizar colegios y barrios",
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom Summary Sheet or Selected School Preview Card
         if (!showPendingList) {
             if (selectedCluster != null) {
                 MapSchoolPreviewCard(
                     cluster = selectedCluster,
                     onClose = { selectedPinCodigo = null },
                     onOpenHistory = { onOpenColegioHistory(selectedCluster.centro.codigo) },
-                    onOpenDirections = {
+                    onOpenGoogleMaps = {
                         val c = selectedCluster.centro
-                        val lat = c.latitud
-                        val lon = c.longitud
-                        if (lat != null && lon != null) {
-                            ValenciaGeoCatalog.openGoogleMapsDirections(
-                                context = context,
-                                lat = lat,
-                                lon = lon,
-                                label = c.nombre.ifBlank { c.codigo }
-                            )
-                        }
+                        ValenciaGeoCatalog.openSchoolInGoogleMaps(
+                            context = context,
+                            nombre = c.nombre,
+                            localidad = c.localidad,
+                            provincia = c.provincia,
+                            codigo = c.codigo
+                        )
+                    },
+                    onOpenGoogleSearch = {
+                        val c = selectedCluster.centro
+                        ValenciaGeoCatalog.openSchoolInGoogleBrowser(
+                            context = context,
+                            nombre = c.nombre,
+                            localidad = c.localidad,
+                            provincia = c.provincia,
+                            codigo = c.codigo
+                        )
                     },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -760,21 +904,58 @@ fun MapaScreen(
                 )
             } else {
                 Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    shadowElevation = 3.dp,
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                    shadowElevation = 10.dp,
+                    color = MaterialTheme.colorScheme.surface,
                     modifier = Modifier
+                        .fillMaxWidth()
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = 12.dp, start = 12.dp, end = 12.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        LegendSwatch(color = BadgeVacante, label = "Vacante")
-                        LegendSwatch(color = BadgeSustitucion, label = "Sust. det.")
-                        LegendSwatch(color = COLOR_PLUM_COMPOSE, label = "Sust. indet.")
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterHorizontally)
+                                .width(36.dp)
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(MaterialTheme.colorScheme.outlineVariant)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${clusters.size} de $geolocatedTotal colegios · $totalVisiblePlazas plazas",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = state.preferences.globalSpecialtyScope.shortLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(bottom = 2.dp)
+                        ) {
+                            LegendSwatch(color = BadgeVacante, label = "Vacante")
+                            LegendSwatch(color = BadgeSustitucion, label = "Sust. det.")
+                            LegendSwatch(color = COLOR_PLUM_COMPOSE, label = "Sust. indet.")
+                        }
                     }
                 }
             }
@@ -785,6 +966,9 @@ fun MapaScreen(
         MapFilterSheet(
             filter = mapFilter,
             availableBarrios = availableBarrios,
+            barrioCounts = barrioCounts,
+            availablePueblos = availablePueblos,
+            puebloCounts = puebloCounts,
             onChange = { mapFilter = it },
             onReset = { mapFilter = MapFilterState(query = mapFilter.query) },
             onApply = {
@@ -813,7 +997,7 @@ fun MapaScreen(
             baseLayer = baseLayer,
             showBarriosOverlay = showBarriosOverlay,
             onlySustituciones = mapFilter.onlySustituciones,
-            hasBarriosData = state.barriosPolygons.isNotEmpty(),
+            hasBarriosData = urbanBarriosPolygons.isNotEmpty(),
             onSelectBaseLayer = { baseLayer = it },
             onToggleBarrios = { showBarriosOverlay = it },
             onToggleOnlySust = { mapFilter = mapFilter.copy(onlySustituciones = it) },
@@ -827,6 +1011,31 @@ fun MapaScreen(
 }
 
 @Composable
+private fun GoogleMapsStylePin(modifier: Modifier = Modifier) {
+    androidx.compose.foundation.Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val cx = w / 2f
+        val r = w * 0.38f
+        val cy = h * 0.38f
+        val pinPath = Path().apply {
+            moveTo(cx, h * 0.94f)
+            cubicTo(cx - w * 0.14f, h * 0.72f, cx - r, cy + r * 0.85f, cx - r, cy)
+            cubicTo(cx - r, cy - r * 1.02f, cx + r, cy - r * 1.02f, cx + r, cy)
+            cubicTo(cx + r, cy + r * 0.85f, cx + w * 0.14f, h * 0.72f, cx, h * 0.94f)
+            close()
+        }
+        clipPath(pinPath) {
+            drawRect(color = Color(0xFF4285F4), topLeft = Offset(0f, 0f), size = androidx.compose.ui.geometry.Size(w, h))
+            drawCircle(color = Color(0xFFEA4335), radius = w * 0.42f, center = Offset(w * 0.25f, h * 0.2f))
+            drawCircle(color = Color(0xFFFBBC04), radius = w * 0.38f, center = Offset(w * 0.18f, h * 0.6f))
+            drawCircle(color = Color(0xFF34A853), radius = w * 0.42f, center = Offset(w * 0.6f, h * 0.8f))
+        }
+        drawCircle(color = Color.White, radius = w * 0.16f, center = Offset(cx, cy))
+    }
+}
+
+@Composable
 private fun MapFloatingChip(
     label: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -834,32 +1043,39 @@ private fun MapFloatingChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        shadowElevation = 2.dp,
-        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = modifier
             .height(48.dp)
-            .clip(RoundedCornerShape(999.dp))
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = null, indication = null, onClick = onClick)
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            shadowElevation = 3.dp,
+            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+            modifier = Modifier
+                .height(38.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .clickable(onClick = onClick)
         ) {
-            Icon(
-                icon,
-                contentDescription = label,
-                tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(18.dp)
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge,
-                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                maxLines = 1
-            )
+            Row(
+                modifier = Modifier.padding(horizontal = 13.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(
+                    icon,
+                    contentDescription = label,
+                    tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1
+                )
+            }
         }
     }
 }
@@ -890,7 +1106,8 @@ private fun MapSchoolPreviewCard(
     cluster: MapSchoolCluster,
     onClose: () -> Unit,
     onOpenHistory: () -> Unit,
-    onOpenDirections: () -> Unit,
+    onOpenGoogleMaps: () -> Unit,
+    onOpenGoogleSearch: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val c = cluster.centro
@@ -983,31 +1200,42 @@ private fun MapSchoolPreviewCard(
                 }
             }
 
+            Button(
+                onClick = onOpenHistory,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("map_preview_history_button")
+            ) {
+                Icon(Icons.Outlined.History, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Ver historial")
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Button(
-                    onClick = onOpenHistory,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .testTag("map_preview_history_button")
-                ) {
-                    Icon(Icons.Outlined.History, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Ver historial")
-                }
                 OutlinedButton(
-                    onClick = onOpenDirections,
+                    onClick = onOpenGoogleMaps,
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
-                        .testTag("map_preview_directions_button")
+                        .testTag("map_preview_google_maps_button")
                 ) {
                     Icon(Icons.Outlined.Directions, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Cómo llegar", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Google Maps", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = onOpenGoogleSearch,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("map_preview_google_search_button")
+                ) {
+                    Icon(Icons.Outlined.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Ver en Google", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -1019,13 +1247,17 @@ private fun MapSchoolPreviewCard(
 private fun MapFilterSheet(
     filter: MapFilterState,
     availableBarrios: List<String>,
+    barrioCounts: Map<String, Int>,
+    availablePueblos: List<String>,
+    puebloCounts: Map<String, Int>,
     onChange: (MapFilterState) -> Unit,
     onReset: () -> Unit,
     onApply: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var barrioQuery by remember { mutableStateOf("") }
-    val filteredBarrios = remember(availableBarrios, barrioQuery, filter.barrios) {
+    var puebloQuery by remember { mutableStateOf("") }
+    val filteredBarrios = remember(availableBarrios, barrioQuery, filter.barrios, barrioCounts) {
         val normQuery = ValenciaGeoCatalog.normalizeKey(barrioQuery)
         val matching = if (normQuery.isEmpty()) {
             availableBarrios
@@ -1036,8 +1268,25 @@ private fun MapFilterSheet(
             }
         }
         val selectedKeys = filter.barrios.map { ValenciaGeoCatalog.canonicalBarrioKey(it) }.toSet()
-        // Keep currently selected barrios first so they're easy to inspect and uncheck
-        matching.sortedByDescending { ValenciaGeoCatalog.canonicalBarrioKey(it) in selectedKeys }
+        matching.sortedWith(
+            compareByDescending<String> { ValenciaGeoCatalog.canonicalBarrioKey(it) in selectedKeys }
+                .thenByDescending { barrioCounts[ValenciaGeoCatalog.canonicalBarrioKey(it)] ?: 0 }
+                .thenBy(String.CASE_INSENSITIVE_ORDER) { ValenciaGeoCatalog.normalizeKey(it) }
+        )
+    }
+    val filteredPueblos = remember(availablePueblos, puebloQuery, filter.localidades, puebloCounts) {
+        val normQuery = ValenciaGeoCatalog.normalizeKey(puebloQuery)
+        val matching = if (normQuery.isEmpty()) {
+            availablePueblos
+        } else {
+            availablePueblos.filter { ValenciaGeoCatalog.normalizeKey(it).contains(normQuery) }
+        }
+        val selectedKeys = filter.localidades.map { ValenciaGeoCatalog.normalizeKey(it) }.toSet()
+        matching.sortedWith(
+            compareByDescending<String> { ValenciaGeoCatalog.normalizeKey(it) in selectedKeys }
+                .thenByDescending { puebloCounts[ValenciaGeoCatalog.normalizeKey(it)] ?: 0 }
+                .thenBy(String.CASE_INSENSITIVE_ORDER) { ValenciaGeoCatalog.normalizeKey(it) }
+        )
     }
 
     ModalBottomSheet(
@@ -1060,7 +1309,12 @@ private fun MapFilterSheet(
                 TextButton(onClick = onReset) { Text("Limpiar") }
             }
 
-            Text("Ciudad / provincia", style = MaterialTheme.typography.titleSmall)
+            Text("Provincia o València ciudad", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "«València ciudad» muestra solo centros del casco urbano (sin pueblos de la provincia ni pedanías).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 CvCityFilter.entries.forEach { city ->
                     val sel = city in filter.cities
@@ -1068,11 +1322,10 @@ private fun MapFilterSheet(
                         selected = sel,
                         onClick = {
                             val nextCities = if (sel) filter.cities - city else filter.cities + city
-                            val nextBarrios = if (nextCities.isNotEmpty() && CvCityFilter.VALENCIA !in nextCities) {
-                                emptySet()
-                            } else {
-                                filter.barrios
-                            }
+                            val allowsValenciaBarrios = nextCities.isEmpty() ||
+                                CvCityFilter.VALENCIA_CIUDAD in nextCities ||
+                                CvCityFilter.VALENCIA in nextCities
+                            val nextBarrios = if (!allowsValenciaBarrios) emptySet() else filter.barrios
                             onChange(filter.copy(cities = nextCities, barrios = nextBarrios))
                         },
                         label = { Text(city.label) },
@@ -1149,13 +1402,20 @@ private fun MapFilterSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = buildString {
-                            append("Barrios de València (${availableBarrios.size})")
-                            if (filter.barrios.isNotEmpty()) append(" · ${filter.barrios.size} sel.")
-                        },
-                        style = MaterialTheme.typography.titleSmall
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = buildString {
+                                append("Barrios de València ciudad (${availableBarrios.size})")
+                                if (filter.barrios.isNotEmpty()) append(" · ${filter.barrios.size} sel.")
+                            },
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "Solo casco urbano · sin pueblos ni pedanías",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     if (filter.barrios.isNotEmpty()) {
                         TextButton(onClick = { onChange(filter.copy(barrios = emptySet())) }) {
                             Text("Quitar")
@@ -1192,11 +1452,12 @@ private fun MapFilterSheet(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         filteredBarrios.forEach { barrio ->
+                            val key = ValenciaGeoCatalog.canonicalBarrioKey(barrio)
+                            val count = barrioCounts[key] ?: 0
                             val sel = ValenciaGeoCatalog.barrioMatches(barrio, filter.barrios)
                             FilterChip(
                                 selected = sel,
                                 onClick = {
-                                    val key = ValenciaGeoCatalog.canonicalBarrioKey(barrio)
                                     val nextBarrios = if (sel) {
                                         filter.barrios.filterNot {
                                             ValenciaGeoCatalog.canonicalBarrioKey(it) == key
@@ -1204,14 +1465,96 @@ private fun MapFilterSheet(
                                     } else {
                                         filter.barrios + barrio
                                     }
-                                    val nextCities = if (nextBarrios.isNotEmpty() && filter.cities.isNotEmpty() && CvCityFilter.VALENCIA !in filter.cities) {
-                                        setOf(CvCityFilter.VALENCIA)
+                                    val nextCities = if (nextBarrios.isNotEmpty() && filter.cities.isNotEmpty() &&
+                                        CvCityFilter.VALENCIA_CIUDAD !in filter.cities &&
+                                        CvCityFilter.VALENCIA !in filter.cities
+                                    ) {
+                                        setOf(CvCityFilter.VALENCIA_CIUDAD)
                                     } else {
                                         filter.cities
                                     }
                                     onChange(filter.copy(cities = nextCities, barrios = nextBarrios))
                                 },
-                                label = { Text(barrio) }
+                                label = { Text(if (count > 0) "$barrio ($count)" else barrio) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (availablePueblos.isNotEmpty()) {
+                HorizontalDivider()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = buildString {
+                                append("Pueblos y municipios (${availablePueblos.size})")
+                                if (filter.localidades.isNotEmpty()) append(" · ${filter.localidades.size} sel.")
+                            },
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "Separados de los barrios de València ciudad",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (filter.localidades.isNotEmpty()) {
+                        TextButton(onClick = { onChange(filter.copy(localidades = emptySet())) }) {
+                            Text("Quitar")
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = puebloQuery,
+                    onValueChange = { puebloQuery = it },
+                    placeholder = { Text("Buscar pueblo (ej. Torrent, Mislata, Cox…)") },
+                    leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (puebloQuery.isNotEmpty()) {
+                            IconButton(onClick = { puebloQuery = "" }) {
+                                Icon(Icons.Outlined.Clear, contentDescription = "Limpiar búsqueda de pueblo")
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("filter_pueblo_search")
+                )
+                if (filteredPueblos.isEmpty()) {
+                    Text(
+                        text = "No hay pueblos que coincidan con «$puebloQuery».",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        filteredPueblos.take(40).forEach { pueblo ->
+                            val key = ValenciaGeoCatalog.normalizeKey(pueblo)
+                            val count = puebloCounts[key] ?: 0
+                            val sel = filter.localidades.any { ValenciaGeoCatalog.normalizeKey(it) == key }
+                            FilterChip(
+                                selected = sel,
+                                onClick = {
+                                    val next = if (sel) {
+                                        filter.localidades.filterNot {
+                                            ValenciaGeoCatalog.normalizeKey(it) == key
+                                        }.toSet()
+                                    } else {
+                                        filter.localidades + pueblo
+                                    }
+                                    onChange(filter.copy(localidades = next))
+                                },
+                                label = { Text(if (count > 0) "$pueblo ($count)" else pueblo) }
                             )
                         }
                     }
@@ -1279,7 +1622,7 @@ private fun MapLayersSheet(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Barrios de València", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                     Text(
-                        if (hasBarriosData) "Muestra los polígonos oficiales de Open Data València."
+                        if (hasBarriosData) "Muestra los 70 barrios urbanos oficiales de València ciudad (sin pueblos ni pedanías)."
                         else "Pulsa «Sincronizar» para descargar los límites de barrios.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1326,7 +1669,7 @@ private fun MapLayersSheet(
                 Text("Actualizar colegios y barrios")
             }
             Text(
-                text = "Mapas gratuitos sin clave API: IGN España / PNOA (CC BY 4.0 scne.es) y © OpenStreetMap contributors.",
+                text = "Mapas gratuitos sin clave API: © CARTO, © OpenStreetMap contributors e IGN España / PNOA (CC BY 4.0 scne.es).",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

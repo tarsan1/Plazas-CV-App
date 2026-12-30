@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.data.holidays.MadridTime
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.io.File
 import java.io.FileOutputStream
@@ -43,6 +44,19 @@ data class PdfDownloadResult(
     val lastModified: String? = null,
     val errorMessage: String? = null
 )
+
+sealed class RemoteFeedResult {
+    data class NotModified(val httpStatus: Int = 304) : RemoteFeedResult()
+    data class Found(
+        val link: DiscoveredPdfLink,
+        val etag: String? = null,
+        val lastModified: String? = null,
+        val contentLength: Long = -1L,
+        val feedEtag: String? = null
+    ) : RemoteFeedResult()
+    data class NotFound(val reason: String, val feedEtag: String? = null) : RemoteFeedResult()
+    data class Unavailable(val reason: String) : RemoteFeedResult()
+}
 
 class GvaScraper(
     private val context: Context? = null,
@@ -84,6 +98,86 @@ class GvaScraper(
             ScrapeDiscoveryResult.Error(
                 message = "Error analizando la web oficial: ${e.message ?: e.javaClass.simpleName}"
             )
+        }
+    }
+
+    /**
+     * Consulta un pequeño archivo JSON (< 1 KB) generado por GitHub Actions en sus servidores
+     * usando ETag/If-None-Match (HTTP 304 no descarga cuerpo si no hay cambios).
+     */
+    fun checkRemoteFeed(
+        feedUrl: String = DEFAULT_SERVER_FEED_URL,
+        previousEtag: String? = null
+    ): RemoteFeedResult {
+        if (!feedUrl.startsWith("https://", ignoreCase = true)) {
+            return RemoteFeedResult.Unavailable("URL de servidor no HTTPS.")
+        }
+        val reqBuilder = Request.Builder()
+            .url(feedUrl)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json")
+        if (!previousEtag.isNullOrBlank()) {
+            reqBuilder.header("If-None-Match", previousEtag.trim())
+        }
+        return try {
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (resp.code == 304) {
+                    return RemoteFeedResult.NotModified(304)
+                }
+                if (!resp.isSuccessful) {
+                    return RemoteFeedResult.Unavailable("Feed remoto no disponible (HTTP ${resp.code}).")
+                }
+                val body = resp.body?.string().orEmpty()
+                val feedEtag = resp.header("ETag")
+                parseRemoteFeedJson(body, feedEtag)
+            }
+        } catch (e: Exception) {
+            RemoteFeedResult.Unavailable(e.message ?: "error de red")
+        }
+    }
+
+    internal fun parseRemoteFeedJson(jsonText: String, feedEtag: String? = null): RemoteFeedResult {
+        return try {
+            val obj = JSONObject(jsonText.trim().removePrefix("\uFEFF"))
+            val status = obj.optString("status").uppercase(Locale.ROOT)
+            if (status == "NOT_FOUND") {
+                val reason = obj.optString("reason")
+                    .ifBlank { "Sin publicaciones nuevas en el servidor." }
+                return RemoteFeedResult.NotFound(reason = reason, feedEtag = feedEtag)
+            }
+            if (status != "FOUND") {
+                return RemoteFeedResult.Unavailable("Estado de feed desconocido.")
+            }
+            val pdfUrl = obj.optString("pdfUrl").trim()
+            if (!pdfUrl.startsWith("https://", ignoreCase = true)) {
+                return RemoteFeedResult.Unavailable("Enlace PDF inválido en el feed.")
+            }
+            val urlLower = pdfUrl.lowercase(Locale.ROOT)
+            if (FORBIDDEN_URL_TERMS.any { urlLower.contains(it) }) {
+                return RemoteFeedResult.Unavailable("Enlace rechazado por filtro de seguridad.")
+            }
+            val fileName = obj.optString("fileName")
+                .ifBlank { pdfUrl.substringAfterLast("/").substringBefore("?").ifBlank { "pue_prov.pdf" } }
+            val anchorText = obj.optString("anchorText").ifBlank { "Listado provisional de puestos ofertados" }
+            val contextDate = obj.optString("contextDateIso").takeIf { it.isNotBlank() }
+            val etag = obj.optString("etag").takeIf { it.isNotBlank() }
+            val lastMod = obj.optString("lastModified").takeIf { it.isNotBlank() }
+            val contentLength = obj.optLong("contentLength", -1L)
+
+            RemoteFeedResult.Found(
+                link = DiscoveredPdfLink(
+                    url = pdfUrl,
+                    anchorText = anchorText,
+                    contextDateIso = contextDate,
+                    fileName = fileName
+                ),
+                etag = etag,
+                lastModified = lastMod,
+                contentLength = contentLength,
+                feedEtag = feedEtag
+            )
+        } catch (e: Exception) {
+            RemoteFeedResult.Unavailable("JSON del feed inválido: ${e.message ?: "error"}")
         }
     }
 
@@ -277,6 +371,8 @@ class GvaScraper(
     companion object {
         const val OFFICIAL_PAGE_URL =
             "https://ceice.gva.es/es/web/rrhh-educacion/convocatoria-y-peticion-telematica"
+        const val DEFAULT_SERVER_FEED_URL =
+            "https://raw.githubusercontent.com/tarsan1/Plazas-CV-App/gva-feed/latest.json"
         private const val USER_AGENT = "PlazasDocentesCV-Android/1.0 (uso personal no comercial)"
 
         private val FORBIDDEN_TEXT_TERMS = listOf(

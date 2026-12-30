@@ -14,10 +14,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Directions
 import androidx.compose.material.icons.outlined.EditLocationAlt
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.Notes
+import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.School
 import androidx.compose.material3.Card
@@ -35,10 +37,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.db.CentroEntity
 import com.example.data.db.PlazaConCentro
+import com.example.data.geo.ValenciaGeoCatalog
 import com.example.data.holidays.MadridTime
 import com.example.data.model.ColegioSummary
 import com.example.data.model.SpecialtyGroup
@@ -57,6 +63,7 @@ fun ColegioHistorySheet(
     onEditLocation: (CentroEntity) -> Unit,
     onOpenPdfForConv: (Long) -> Unit
 ) {
+    val context = LocalContext.current
     val sortedPlazas = plazas.sortedWith(
         compareByDescending<PlazaConCentro> { it.plaza.fechaAdjudicacion }
             .thenBy { it.plaza.especialidadCodigo }
@@ -170,6 +177,50 @@ fun ColegioHistorySheet(
                     Icon(Icons.Outlined.EditLocationAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Ubicación")
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        ValenciaGeoCatalog.openSchoolInGoogleMaps(
+                            context = context,
+                            nombre = effCentro.nombre,
+                            localidad = effCentro.localidad,
+                            provincia = effCentro.provincia,
+                            codigo = effCentro.codigo
+                        )
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("colegio_google_maps_button")
+                ) {
+                    Icon(Icons.Outlined.Directions, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Google Maps", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = {
+                        ValenciaGeoCatalog.openSchoolInGoogleBrowser(
+                            context = context,
+                            nombre = effCentro.nombre,
+                            localidad = effCentro.localidad,
+                            provincia = effCentro.provincia,
+                            codigo = effCentro.codigo
+                        )
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("colegio_google_search_button")
+                ) {
+                    Icon(Icons.Outlined.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Ver en Google", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
 

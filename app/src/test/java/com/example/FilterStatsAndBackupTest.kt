@@ -109,9 +109,13 @@ class FilterStatsAndBackupTest {
 
     @Test
     fun restrictsAndPurgesNonAllowedSpecialties() = runBlocking {
-        val allowed = setOf("120", "121", "128", "153")
+        val allowed = setOf("120", "121", "128", "153", "156")
         val initial = com.example.data.db.SpecialtyDefaults.initialEquivalences().map { it.codigo }.toSet()
         assertEquals(allowed, initial)
+        assertEquals(
+            com.example.data.model.GlobalSpecialtyScope.PRIMARIA,
+            com.example.data.model.AppPreferences().globalSpecialtyScope
+        )
 
         val convId = db.convocatoriaDao().insert(
             ConvocatoriaEntity(
@@ -223,5 +227,31 @@ class FilterStatsAndBackupTest {
         )
         assertFalse(second)
         assertEquals(1, db.notificationLogDao().observeRecent().first().size)
+    }
+
+    @Test
+    fun automaticCheckNeverUsesPhoneNetwork() = runBlocking {
+        val prefs = com.example.data.prefs.PreferencesRepository(context)
+        val holidayManager = com.example.data.holidays.HolidayManager(db.festivoDao())
+        val scraper = com.example.data.network.GvaScraper()
+        val pdfExtractor = com.example.data.pdf.GvaPdfExtractor(context)
+        val geoSync = com.example.data.geo.CentrosCatalogSync(context, db.centroDao())
+        val notificationHelper = NotificationHelper(context, db.notificationLogDao())
+        val backupManager = BackupManager(context, db)
+        val repo = com.example.data.AppRepository(
+            context = context,
+            database = db,
+            prefs = prefs,
+            holidayManager = holidayManager,
+            scraper = scraper,
+            pdfExtractor = pdfExtractor,
+            geoSync = geoSync,
+            notificationHelper = notificationHelper,
+            backupManager = backupManager
+        )
+        val outcome = repo.checkOfficialWebsite(trigger = "WORKMANAGER", bypassSchedule = false)
+        assertTrue("Expected Skipped, got $outcome", outcome is com.example.data.SyncCheckOutcome.Skipped)
+        val logs = db.checkLogDao().observeRecent().first()
+        assertEquals("SOLO_SERVIDOR_EXTERNO", logs.firstOrNull()?.result)
     }
 }

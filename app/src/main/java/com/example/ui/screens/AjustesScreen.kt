@@ -93,63 +93,33 @@ fun AjustesScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Monitoring schedule
+        // 1. Monitoring schedule (external GitHub Actions only)
         item {
-            SettingsCard("Monitorización automática") {
-                ToggleRow(
-                    title = "Activar vigilancia automática",
-                    subtitle = "Comprueba la web oficial de la GVA en la franja configurada.",
-                    checked = p.monitoringEnabled,
-                    onCheckedChange = { v -> onUpdatePrefs { it.copy(monitoringEnabled = v) } }
-                )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-                Text("Intervalo objetivo: ${p.checkIntervalMinutes} min", style = MaterialTheme.typography.titleSmall)
-                Slider(
-                    value = p.checkIntervalMinutes.toFloat(),
-                    onValueChange = { v -> onUpdatePrefs { it.copy(checkIntervalMinutes = v.toInt()) } },
-                    valueRange = 5f..60f,
-                    steps = 10
-                )
+            SettingsCard("Monitorización externa (0 datos en el móvil)") {
                 Text(
-                    "Límite real de Android: el servicio en primer plano (dataSync) permite comprobar cada 5 min con una notificación discreta durante la franja; WorkManager actúa como red de seguridad con mínimo de 15 min. Si se pulsa «Forzar detención», Android suspende la app hasta abrirla de nuevo.",
+                    "La comprobación automática cada 30 minutos (lunes y miércoles, hora Europe/Madrid) se ejecuta únicamente fuera de tu teléfono, en los servidores gratuitos de GitHub Actions. Tu móvil nunca usa datos móviles ni Wi-Fi para comprobar periódicamente si ha salido el documento.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.height(10.dp))
-                Text("Días activos (hora Europe/Madrid)", style = MaterialTheme.typography.titleSmall)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(
-                        Calendar.MONDAY to "Lun",
-                        Calendar.TUESDAY to "Mar",
-                        Calendar.WEDNESDAY to "Mié",
-                        Calendar.THURSDAY to "Jue",
-                        Calendar.FRIDAY to "Vie",
-                        Calendar.SATURDAY to "Sáb",
-                        Calendar.SUNDAY to "Dom"
-                    ).forEach { (day, label) ->
-                        FilterChip(
-                            selected = day in p.activeDays,
-                            onClick = {
-                                onUpdatePrefs { cur ->
-                                    val next = if (day in cur.activeDays) cur.activeDays - day else cur.activeDays + day
-                                    cur.copy(activeDays = next.ifEmpty { setOf(Calendar.MONDAY, Calendar.WEDNESDAY) })
-                                }
-                            },
-                            label = { Text(label) }
-                        )
-                    }
-                }
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    "Franja actual: ${String.format("%02d:%02d", p.activeStartHour, p.activeStartMinute)}–${String.format("%02d:%02d", p.activeEndHour, p.activeEndMinute)} · Cambio de hora CET/CEST automático.",
+                    "Cuando el documento sale publicado ese día, GitHub Actions deja de consultar la GVA hasta el próximo lunes o miércoles. Para recibir aviso push instantáneo desde GitHub sin que la app sondee, añade el secreto gratuito NTFY_TOPIC en tu repositorio.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                 ToggleRow(
-                    title = "Solo mediante Wi-Fi",
-                    subtitle = "Evita consumir datos móviles durante la vigilancia.",
+                    title = "Solo mediante Wi-Fi (descargas manuales)",
+                    subtitle = "Evita consumir datos móviles al pulsar «Comprobar ahora».",
                     checked = p.wifiOnly,
                     onCheckedChange = { v -> onUpdatePrefs { it.copy(wifiOnly = v) } }
+                )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                ToggleRow(
+                    title = "Leer estado desde GitHub al comprobar",
+                    subtitle = "Al pulsar «Comprobar ahora» consulta primero el archivo latest.json publicado por GitHub Actions antes de acceder a la web de la GVA.",
+                    checked = p.useServerFeed,
+                    onCheckedChange = { v -> onUpdatePrefs { it.copy(useServerFeed = v) } }
                 )
             }
         }
@@ -225,7 +195,7 @@ fun AjustesScreen(
         item {
             SettingsCard("Especialidades activas (Maestros)") {
                 Text(
-                    "Esta app filtra exclusivamente tus 4 especialidades oficiales de Maestros: 120 (Infantil), 121 (Inglés), 128 (Primaria) y 153 (FPA - Maestros). El resto de códigos quedan excluidos.",
+                    "Esta app filtra exclusivamente las especialidades oficiales de Maestros: 120 (Infantil), 121 (Inglés), 128 (Primaria), 153 (FPA - Maestros) y 156 (FPA Comunicación - Inglés). El resto de códigos quedan excluidos.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -492,7 +462,7 @@ fun AjustesScreen(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    "Librerías libres: Jetpack Compose / Material 3 / Room / WorkManager / DataStore (Apache 2.0), OkHttp (Apache 2.0), jsoup (MIT), PDFBox-Android (Apache 2.0), osmdroid (Apache 2.0). Mapas gratuitos sin clave API: © IGN España / PNOA (CC BY 4.0 scne.es) y © OpenStreetMap contributors.",
+                    "Librerías libres: Jetpack Compose / Material 3 / Room / WorkManager / DataStore (Apache 2.0), OkHttp (Apache 2.0), jsoup (MIT), PDFBox-Android (Apache 2.0), osmdroid (Apache 2.0). Mapas gratuitos sin clave API: © Esri, © OpenStreetMap contributors e IGN España / PNOA (CC BY 4.0 scne.es).",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

@@ -3,10 +3,12 @@ package com.example.ai
 import com.example.data.db.CentroEntity
 import com.example.data.db.ConvocatoriaEntity
 import com.example.data.db.PlazaConCentro
+import com.example.data.geo.ValenciaGeoCatalog
 import com.example.data.holidays.MadridTime
 import com.example.data.model.ColegioSummary
 import com.example.data.model.PlazaTypes
 import java.text.Normalizer
+import java.time.LocalDate
 import java.util.Locale
 
 object PlazaDataContextBuilder {
@@ -15,12 +17,13 @@ object PlazaDataContextBuilder {
         "que", "cual", "cuales", "cuanto", "cuanta", "cuantos", "cuantas", "cuando", "donde",
         "como", "quien", "para", "por", "con", "sin", "los", "las", "una", "uno", "unos",
         "unas", "del", "al", "en", "de", "la", "el", "es", "son", "hay", "ha", "han", "esta",
-        "estan", "este", "esta", "eso", "esa", "plaza", "plazas", "centro", "centros",
+        "estan", "este", "eso", "esa", "plaza", "plazas", "centro", "centros",
         "colegio", "colegios", "ultimos", "ultimas", "ultimo", "ultima", "mes", "meses",
         "dia", "dias", "ano", "anos", "ahora", "disponible", "disponibles", "ofertado",
-        "ofertadas", "salio", "salió", "convocatoria", "convocatorias", "valencia", "dime",
+        "ofertadas", "salio", "convocatoria", "convocatorias", "valencia", "dime",
         "muestra", "abre", "abrir", "buscar", "busca", "filtra", "filtrar", "ver", "quiero",
-        "sobre", "mas", "más", "menos", "todos", "todas", "tiene", "tienen", "han", "fue"
+        "sobre", "mas", "menos", "todos", "todas", "tiene", "tienen", "fue", "documento",
+        "informe", "pdf", "tabla", "lista", "listado", "preparame", "hazme", "genera", "crea"
     )
 
     fun buildContextSnapshot(
@@ -28,10 +31,16 @@ object PlazaDataContextBuilder {
         convocatorias: List<ConvocatoriaEntity>,
         allPlazas: List<PlazaConCentro>,
         colegios: List<ColegioSummary>,
-        centros: List<CentroEntity>
+        centros: List<CentroEntity>,
+        forDocument: Boolean = false
     ): String {
-        val sb = StringBuilder(8192)
+        val sb = StringBuilder(if (forDocument) 24576 else 10240)
         val todayIso = MadridTime.todayIso()
+        val today = runCatching { LocalDate.parse(todayIso) }.getOrNull() ?: LocalDate.now()
+        val cutoff30 = today.minusDays(30).toString()
+        val cutoff90 = today.minusDays(90).toString()
+        val cutoff365 = today.minusDays(365).toString()
+
         val activeConvs = convocatorias.filter { it.isActiveVersion }.sortedByDescending { it.fechaAdjudicacion }
         val latestConv = activeConvs.firstOrNull()
         val latestDate = latestConv?.fechaAdjudicacion.orEmpty()
@@ -40,7 +49,8 @@ object PlazaDataContextBuilder {
         }.orEmpty()
 
         sb.appendLine("FECHA_HOY_MADRID: $todayIso")
-        sb.appendLine("ESPECIALIDADES_APP: 120=INFANTIL, 121=INGLES, 128=PRIMARIA, 153=FPA_MAESTROS (solo estas 4)")
+        sb.appendLine("FECHAS_VENTANAS: 30d>=$cutoff30 | 3m(90d)>=$cutoff90 | 12m(365d)>=$cutoff365")
+        sb.appendLine("ESPECIALIDADES_APP: 120=INFANTIL, 121=INGLES, 128=PRIMARIA, 153=FPA_MAESTROS, 156=FPA_INGLES")
         sb.appendLine("CONVOCATORIAS_ACTIVAS_TOTAL: ${activeConvs.size}")
         if (activeConvs.isEmpty()) {
             sb.appendLine("ESTADO_DATOS: Aún no hay convocatorias ni plazas descargadas en la app.")
@@ -48,7 +58,7 @@ object PlazaDataContextBuilder {
         }
 
         sb.appendLine("\nULTIMAS_CONVOCATORIAS:")
-        activeConvs.take(15).forEach { c ->
+        activeConvs.take(if (forDocument) 25 else 15).forEach { c ->
             sb.appendLine(
                 "- fecha=${c.fechaAdjudicacion} | fechaDoc=${c.fechaDocumento} | titulo=${c.titulo} | plazas=${c.matchingRowsExtracted} | origen=${c.source}"
             )
@@ -64,10 +74,22 @@ object PlazaDataContextBuilder {
                 appendBreakdownLine(sb, "${k.first} (${k.second})", list)
             }
 
+        sb.appendLine("\nRESUMEN_POR_TERRITORIO_Y_ESPECIALIDAD:")
+        val valenciaCiudadPlazas = allPlazas.filter { isValenciaCiudad(it) }
+        val valenciaProvPueblos = allPlazas.filter {
+            !isValenciaCiudad(it) && normalize(it.plaza.provincia).contains("valenc")
+        }
+        val alicantePlazas = allPlazas.filter { normalize(it.plaza.provincia).contains("alacant") || normalize(it.plaza.provincia).contains("alicant") }
+        val castellonPlazas = allPlazas.filter { normalize(it.plaza.provincia).contains("castell") }
+        appendBreakdownLine(sb, "VALENCIA_CIUDAD (solo casco urbano)", valenciaCiudadPlazas)
+        appendBreakdownLine(sb, "VALENCIA_PROVINCIA_PUEBLOS (sin València ciudad)", valenciaProvPueblos)
+        appendBreakdownLine(sb, "ALICANTE", alicantePlazas)
+        appendBreakdownLine(sb, "CASTELLON", castellonPlazas)
+
         sb.appendLine("\nRESUMEN_MENSUAL_GLOBAL:")
         allPlazas.groupBy { it.plaza.fechaAdjudicacion.take(7) }
             .toSortedMap()
-            .entries.toList().takeLast(12)
+            .entries.toList().takeLast(if (forDocument) 18 else 12)
             .forEach { (ym, list) ->
                 appendBreakdownLine(sb, ym, list)
             }
@@ -80,35 +102,84 @@ object PlazaDataContextBuilder {
             }
         }
 
-        // València neighborhoods breakdown (global + latest)
-        val valenciaBarriosAll = allPlazas
+        // Exact top schools in VALÈNCIA CIUDAD (strictly urban, excluding province pueblos!)
+        val topLimit = if (forDocument) 20 else 10
+        if (valenciaCiudadPlazas.isNotEmpty()) {
+            sb.appendLine("\nTOP_COLEGIOS_VALENCIA_CIUDAD_ULTIMOS_3_MESES (desde $cutoff90):")
+            val vlc90 = valenciaCiudadPlazas.filter { it.plaza.fechaAdjudicacion >= cutoff90 }
+            appendTopSchoolsSection(sb, vlc90, topLimit)
+
+            sb.appendLine("\nTOP_COLEGIOS_VALENCIA_CIUDAD_PRIMARIA_ULTIMOS_3_MESES (desde $cutoff90):")
+            appendTopSchoolsSection(sb, vlc90.filter { it.plaza.especialidadGrupo == "PRIMARIA" }, topLimit)
+
+            if (forDocument) {
+                sb.appendLine("\nTOP_COLEGIOS_VALENCIA_CIUDAD_INFANTIL_ULTIMOS_3_MESES (desde $cutoff90):")
+                appendTopSchoolsSection(sb, vlc90.filter { it.plaza.especialidadGrupo == "INFANTIL" }, 15)
+
+                sb.appendLine("\nTOP_COLEGIOS_VALENCIA_CIUDAD_INGLES_ULTIMOS_3_MESES (desde $cutoff90):")
+                appendTopSchoolsSection(sb, vlc90.filter { it.plaza.especialidadGrupo == "INGLES" }, 15)
+
+                sb.appendLine("\nTOP_COLEGIOS_VALENCIA_CIUDAD_FPA_ULTIMOS_3_MESES (desde $cutoff90):")
+                appendTopSchoolsSection(sb, vlc90.filter { it.plaza.especialidadGrupo == "FPA" }, 15)
+
+                sb.appendLine("\nTOP_COLEGIOS_VALENCIA_CIUDAD_HISTORICO_TOTAL:")
+                appendTopSchoolsSection(sb, valenciaCiudadPlazas, 25)
+            }
+        }
+
+        if (forDocument) {
+            val all90 = allPlazas.filter { it.plaza.fechaAdjudicacion >= cutoff90 }
+            sb.appendLine("\nTOP_COLEGIOS_TODAS_PROVINCIAS_ULTIMOS_3_MESES (desde $cutoff90):")
+            appendTopSchoolsSection(sb, all90, 20)
+
+            sb.appendLine("\nTOP_COLEGIOS_TODAS_PROVINCIAS_PRIMARIA_ULTIMOS_3_MESES (desde $cutoff90):")
+            appendTopSchoolsSection(sb, all90.filter { it.plaza.especialidadGrupo == "PRIMARIA" }, 20)
+
+            sb.appendLine("\nTOP_COLEGIOS_TODAS_PROVINCIAS_INFANTIL_ULTIMOS_3_MESES (desde $cutoff90):")
+            appendTopSchoolsSection(sb, all90.filter { it.plaza.especialidadGrupo == "INFANTIL" }, 15)
+
+            sb.appendLine("\nTOP_COLEGIOS_TODAS_PROVINCIAS_INGLES_ULTIMOS_3_MESES (desde $cutoff90):")
+            appendTopSchoolsSection(sb, all90.filter { it.plaza.especialidadGrupo == "INGLES" }, 15)
+
+            val all30 = allPlazas.filter { it.plaza.fechaAdjudicacion >= cutoff30 }
+            sb.appendLine("\nRESUMEN_ULTIMOS_30_DIAS (desde $cutoff30):")
+            appendBreakdownLine(sb, "ULTIMOS_30D_TOTAL", all30)
+            all30.groupBy { it.plaza.especialidadGrupo }.forEach { (g, list) ->
+                appendBreakdownLine(sb, "ULTIMOS_30D_$g", list)
+            }
+        }
+
+        // València urban neighborhoods breakdown
+        val valenciaBarriosAll = valenciaCiudadPlazas
             .filter { !it.centro?.barrioValencia.isNullOrBlank() }
-            .groupBy { it.centro!!.barrioValencia!!.trim() }
+            .groupBy { ValenciaGeoCatalog.canonicalUrbanBarrioLabel(it.centro!!.barrioValencia) ?: it.centro.barrioValencia!!.trim() }
         if (valenciaBarriosAll.isNotEmpty()) {
-            sb.appendLine("\nBARRIOS_VALENCIA (total_hist | ultima_conv | vac | sust_det | sust_indet):")
+            sb.appendLine("\nBARRIOS_VALENCIA_CIUDAD (total_hist | ult_3m | ultima_conv | vac | sust_det | sust_indet):")
             valenciaBarriosAll.entries
                 .sortedByDescending { it.value.size }
                 .forEach { (barrio, list) ->
+                    val in90 = list.count { it.plaza.fechaAdjudicacion >= cutoff90 }
                     val inLatest = list.count { it.plaza.fechaAdjudicacion == latestDate }
                     val vac = list.count { it.plaza.tipoPlaza == PlazaTypes.VACANTE }
                     val det = list.count { it.plaza.tipoPlaza == PlazaTypes.SUSTITUCION_DETERMINADA }
                     val indet = list.count { it.plaza.tipoPlaza == PlazaTypes.SUSTITUCION_INDETERMINADA }
-                    sb.appendLine("- $barrio: hist=${list.size}, ultima=$inLatest, vac=$vac, det=$det, indet=$indet")
+                    sb.appendLine("- $barrio: hist=${list.size}, ult3m=$in90, ultima=$inLatest, vac=$vac, det=$det, indet=$indet")
                 }
         }
 
-        // Top municipalities
-        sb.appendLine("\nTOP_LOCALIDADES:")
+        // Top municipalities (pueblos separated from València ciudad)
+        sb.appendLine("\nTOP_PUEBLOS_Y_MUNICIPIOS:")
         allPlazas.groupBy { it.plaza.localidad.ifBlank { "SIN_LOCALIDAD" } }
             .entries.sortedByDescending { it.value.size }.take(25)
             .forEach { (loc, list) ->
+                val in90 = list.count { it.plaza.fechaAdjudicacion >= cutoff90 }
                 val inLatest = list.count { it.plaza.fechaAdjudicacion == latestDate }
-                sb.appendLine("- $loc: hist=${list.size}, ultima=$inLatest")
+                sb.appendLine("- $loc: hist=${list.size}, ult3m=$in90, ultima=$inLatest")
             }
 
-        // Top schools
+        // Top schools overall
         sb.appendLine("\nTOP_COLEGIOS_HISTORICO:")
-        colegios.take(25).forEach { col ->
+        colegios.take(if (forDocument) 30 else 25).forEach { col ->
             sb.appendLine(
                 "- [${col.codigo}] ${col.nombre} | ${col.localidad}" +
                     (if (!col.barrioValencia.isNullOrBlank()) " (${col.barrioValencia})" else "") +
@@ -128,11 +199,14 @@ object PlazaDataContextBuilder {
                         item.plaza.centroNombre,
                         item.plaza.localidad,
                         item.plaza.pedania,
+                        item.plaza.provincia,
                         item.centro?.barrioValencia,
                         item.centro?.distritoValencia,
                         item.plaza.especialidadCodigo,
                         item.plaza.especialidadNombre,
+                        item.plaza.especialidadGrupo,
                         item.plaza.tipoPlaza,
+                        item.plaza.reqLing,
                         item.plaza.observaciones
                     ).joinToString(" ")
                 )
@@ -140,8 +214,9 @@ object PlazaDataContextBuilder {
             }.sortedByDescending { it.plaza.fechaAdjudicacion }
 
             if (matchedPlazas.isNotEmpty()) {
-                sb.appendLine("\nCOINCIDENCIAS_DETALLADAS_PARA_LA_PREGUNTA (${matchedPlazas.size} total, mostrando hasta 55 más recientes):")
-                matchedPlazas.take(55).forEach { item ->
+                val maxRows = if (forDocument) 85 else 55
+                sb.appendLine("\nCOINCIDENCIAS_DETALLADAS_PARA_LA_PREGUNTA (${matchedPlazas.size} total, mostrando hasta $maxRows más recientes):")
+                matchedPlazas.take(maxRows).forEach { item ->
                     val p = item.plaza
                     val barrio = item.centro?.barrioValencia?.takeIf { it.isNotBlank() }?.let { " | barrio=$it" }.orEmpty()
                     val obs = p.observaciones.takeIf { it.isNotBlank() }?.let { " | obs=\"${it.take(120)}\"" }.orEmpty()
@@ -156,15 +231,16 @@ object PlazaDataContextBuilder {
 
                 // Exact summary per matched school so LLM never miscounts
                 val bySchool = matchedPlazas.groupBy { it.plaza.centroCodigo to it.plaza.centroNombre }
-                if (bySchool.size in 1..15) {
+                if (bySchool.size in 1..25) {
                     sb.appendLine("\nRESUMEN_EXACTO_COLEGIOS_COINCIDENTES:")
                     bySchool.entries.sortedByDescending { it.value.size }.forEach { (k, list) ->
                         val vac = list.count { it.plaza.tipoPlaza == PlazaTypes.VACANTE }
                         val det = list.count { it.plaza.tipoPlaza == PlazaTypes.SUSTITUCION_DETERMINADA }
                         val indet = list.count { it.plaza.tipoPlaza == PlazaTypes.SUSTITUCION_INDETERMINADA }
                         val latestInSchool = list.count { it.plaza.fechaAdjudicacion == latestDate }
+                        val barrio = list.firstNotNullOfOrNull { it.centro?.barrioValencia?.takeIf { b -> b.isNotBlank() } }.orEmpty()
                         sb.appendLine(
-                            "- [${k.first}] ${k.second}: total_hist=${list.size}, ultima_conv=$latestInSchool, vac=$vac, det=$det, indet=$indet, fechas=${list.map { it.plaza.fechaAdjudicacion }.distinct().sortedDescending().take(6).joinToString(",")}"
+                            "- [${k.first}] ${k.second}${if (barrio.isNotBlank()) " ($barrio)" else ""}: total_hist=${list.size}, ultima_conv=$latestInSchool, vac=$vac, det=$det, indet=$indet, fechas=${list.map { it.plaza.fechaAdjudicacion }.distinct().sortedDescending().take(6).joinToString(",")}"
                         )
                     }
                 }
@@ -172,6 +248,40 @@ object PlazaDataContextBuilder {
         }
 
         return sb.toString()
+    }
+
+    private fun isValenciaCiudad(item: PlazaConCentro): Boolean {
+        val loc = item.centro?.localidad?.ifBlank { item.plaza.localidad } ?: item.plaza.localidad
+        val ped = item.centro?.pedania?.ifBlank { item.plaza.pedania } ?: item.plaza.pedania
+        return ValenciaGeoCatalog.isValenciaCiudadCenter(loc, ped, item.centro?.barrioValencia)
+    }
+
+    private fun appendTopSchoolsSection(
+        sb: StringBuilder,
+        list: List<PlazaConCentro>,
+        limit: Int
+    ) {
+        if (list.isEmpty()) {
+            sb.appendLine("- (sin registros en este filtro/ventana)")
+            return
+        }
+        list.groupBy { it.plaza.centroCodigo }
+            .entries
+            .sortedByDescending { it.value.size }
+            .take(limit)
+            .forEachIndexed { idx, (code, plazas) ->
+                val sample = plazas.first()
+                val nombre = sample.centro?.nombre?.ifBlank { sample.plaza.centroNombre } ?: sample.plaza.centroNombre
+                val loc = sample.centro?.localidad?.ifBlank { sample.plaza.localidad } ?: sample.plaza.localidad
+                val barrio = sample.centro?.barrioValencia?.takeIf { it.isNotBlank() }?.let { " | barrio=$it" }.orEmpty()
+                val vac = plazas.count { it.plaza.tipoPlaza == PlazaTypes.VACANTE }
+                val det = plazas.count { it.plaza.tipoPlaza == PlazaTypes.SUSTITUCION_DETERMINADA }
+                val indet = plazas.count { it.plaza.tipoPlaza == PlazaTypes.SUSTITUCION_INDETERMINADA }
+                val lastDate = plazas.maxOfOrNull { it.plaza.fechaAdjudicacion }.orEmpty()
+                sb.appendLine(
+                    "${idx + 1}. [$code] $nombre | $loc$barrio | total=${plazas.size} (vac=$vac, det=$det, indet=$indet) | ultima=$lastDate"
+                )
+            }
     }
 
     private fun appendBreakdownLine(sb: StringBuilder, label: String, list: List<PlazaConCentro>) {

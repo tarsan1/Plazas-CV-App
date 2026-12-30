@@ -1,100 +1,59 @@
 package com.example.monitor
 
 import android.app.AlarmManager
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.os.Build
-import androidx.core.content.ContextCompat
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.PlazasApp
+import com.example.data.holidays.MadridTime
+import com.example.data.notifications.NotificationHelper
 import java.util.concurrent.TimeUnit
 
 object MonitoringScheduler {
     private const val SAFETY_WORK_NAME = "gva_safety_net_worker"
+    private const val ALARM_ONCE_WORK_NAME = "gva_window_start_check"
     private const val ALARM_REQUEST_CODE = 7701
 
+    /**
+     * La comprobación automática cada 30 minutos se ejecuta SIEMPRE fuera del móvil
+     * (en los servidores gratuitos de GitHub Actions: `.github/workflows/check-gva.yml`),
+     * nunca usando datos móviles ni Wi-Fi del usuario.
+     * En el teléfono se cancela cualquier trabajo periódico heredado.
+     */
     suspend fun syncSchedule(context: Context) {
-        val app = context.applicationContext as? PlazasApp ?: return
-        val prefs = app.container.prefs.getCurrent()
-
-        if (!prefs.monitoringEnabled) {
-            cancelAll(context)
-            return
-        }
-
-        // WorkManager safety net (15-min Android minimum floor)
-        val constraints = Constraints.Builder()
-            .setRequiredNetworkType(if (prefs.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
-            .build()
-        val req = PeriodicWorkRequestBuilder<SafetyNetWorker>(15, TimeUnit.MINUTES)
-            .setConstraints(constraints)
-            .build()
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-            SAFETY_WORK_NAME,
-            ExistingPeriodicWorkPolicy.UPDATE,
-            req
-        )
-
-        val window = app.container.holidayManager.evaluateWindow(
-            startHour = prefs.activeStartHour,
-            startMinute = prefs.activeStartMinute,
-            endHour = prefs.activeEndHour,
-            endMinute = prefs.activeEndMinute,
-            activeDays = prefs.activeDays
-        )
-
-        if (window.inWindow) {
-            startForegroundServiceIfAllowed(context)
-        }
-
-        val nextStart = app.container.holidayManager.nextWindowStartMillis(
-            startHour = prefs.activeStartHour,
-            startMinute = prefs.activeStartMinute,
-            activeDays = prefs.activeDays
-        )
-        if (nextStart != null) {
-            scheduleNextWindowAlarm(context, nextStart)
-        }
+        cancelAll(context)
     }
 
-    private fun scheduleNextWindowAlarm(context: Context, triggerAtMillis: Long) {
-        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val intent = Intent(context, WindowAlarmReceiver::class.java)
-        val pi = PendingIntent.getBroadcast(
-            context,
-            ALARM_REQUEST_CODE,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, pi)
-    }
-
-    fun startForegroundServiceIfAllowed(context: Context) {
-        val intent = Intent(context, MonitoringForegroundService::class.java)
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ContextCompat.startForegroundService(context, intent)
-            } else {
-                context.startService(intent)
-            }
-        } catch (_: Exception) {
-            // Android 12+ background start restrictions: WorkManager safety net stays armed
-        }
+    fun enqueueSilentOneShotCheck(context: Context) {
+        // Sin sondeo automático desde el móvil: solo se consulta al pulsar "Comprobar ahora".
+        clearLegacyMonitoringNotification(context)
     }
 
     fun stopForegroundService(context: Context) {
-        context.stopService(Intent(context, MonitoringForegroundService::class.java))
+        try {
+            context.stopService(Intent(context, MonitoringForegroundService::class.java))
+        } catch (_: Exception) {
+            // Ignored
+        }
+    }
+
+    fun clearLegacyMonitoringNotification(context: Context) {
+        val nm = context.getSystemService(NotificationManager::class.java)
+        nm?.cancel(NotificationHelper.FOREGROUND_NOTIFICATION_ID)
     }
 
     fun cancelAll(context: Context) {
         WorkManager.getInstance(context).cancelUniqueWork(SAFETY_WORK_NAME)
+        WorkManager.getInstance(context).cancelUniqueWork(ALARM_ONCE_WORK_NAME)
         val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
         val pi = PendingIntent.getBroadcast(
             context,
@@ -104,6 +63,7 @@ object MonitoringScheduler {
         )
         if (pi != null) am?.cancel(pi)
         stopForegroundService(context)
+        clearLegacyMonitoringNotification(context)
     }
 }
 
@@ -112,8 +72,8 @@ class SafetyNetWorker(
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
-        val app = applicationContext as? PlazasApp ?: return Result.success()
-        app.container.repository.checkOfficialWebsite(trigger = "WORKMANAGER", bypassSchedule = false)
+        // Seguro ante trabajos antiguos en cola tras actualizar la app: cero consumo de red.
+        MonitoringScheduler.cancelAll(applicationContext)
         return Result.success()
     }
 }

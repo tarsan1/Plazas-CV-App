@@ -49,7 +49,7 @@ abstract class AppDatabase : RoomDatabase() {
 
         suspend fun seedDefaultsIfEmpty(db: AppDatabase) {
             val allowed = SpecialtyDefaults.ALLOWED_CODES
-            // Strictly keep ONLY the 4 requested Maestros specialties (120, 121, 128, 153)
+            // Strictly keep ONLY the requested Maestros specialties (120, 121, 128, 153, 156)
             val existingSpecs = db.especialidadDao().getAll()
             if (existingSpecs.isEmpty()) {
                 db.especialidadDao().insertIgnore(SpecialtyDefaults.initialEquivalences())
@@ -59,7 +59,7 @@ abstract class AppDatabase : RoomDatabase() {
                     db.especialidadDao().deleteNotIn(allowed.toList())
                     db.plazaDao().deleteBySpecialtyCodesNotIn(allowed.toList())
                 }
-                // Ensure all 4 required specialties exist and remain enabled
+                // Ensure all required specialties exist and remain enabled
                 db.especialidadDao().insertIgnore(SpecialtyDefaults.initialEquivalences())
                 SpecialtyDefaults.initialEquivalences().forEach { req ->
                     val current = existingSpecs.firstOrNull { it.codigo == req.codigo }
@@ -68,7 +68,7 @@ abstract class AppDatabase : RoomDatabase() {
                     }
                 }
             }
-            // Extra safety: purge any plaza from outside the 4 allowed codes
+            // Extra safety: purge any plaza from outside the allowed codes
             db.plazaDao().deleteBySpecialtyCodesNotIn(allowed.toList())
 
             val existingHolidays = db.festivoDao().getAll()
@@ -80,7 +80,7 @@ abstract class AppDatabase : RoomDatabase() {
 }
 
 object SpecialtyDefaults {
-    val ALLOWED_CODES = setOf("120", "121", "128", "153")
+    val ALLOWED_CODES = setOf("120", "121", "128", "153", "156")
 
     fun initialEquivalences(): List<EspecialidadEquivalenciaEntity> = listOf(
         EspecialidadEquivalenciaEntity(
@@ -114,6 +114,14 @@ object SpecialtyDefaults {
             cuerpoEsperado = "MAESTROS",
             enabled = true,
             nota = "Formación de Personas Adultas (cuerpo de Maestros)."
+        ),
+        EspecialidadEquivalenciaEntity(
+            codigo = "156",
+            grupo = "FPA",
+            nombreOficial = "FPA COMUNICACIÓN (INGLÉS)",
+            cuerpoEsperado = "MAESTROS",
+            enabled = true,
+            nota = "Formación de Personas Adultas - Comunicación Inglés (cuerpo de Maestros)."
         )
     )
 }

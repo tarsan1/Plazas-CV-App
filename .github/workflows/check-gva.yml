@@ -1,0 +1,252 @@
+name: Comprobar GVA en servidor (gratis)
+
+on:
+  schedule:
+    # Lunes y miércoles cada 30 min (UTC 06:00-20:30 cubre ~07:00-22:30 hora Madrid todo el año)
+    - cron: '*/30 6-20 * * 1,3'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-gva:
+    name: Revisar ceice.gva.es y actualizar latest.json
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Preparar rama de datos gva-feed
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" gva-feed > /dev/null 2>&1; then
+            git clone --branch gva-feed --single-branch --depth 1 \
+              "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" feed
+          else
+            mkdir -p feed
+            cd feed
+            git init -b gva-feed
+            git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          fi
+
+      - name: Consultar web oficial GVA desde servidores de GitHub
+        id: check
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import urllib.parse
+          import urllib.request
+          from html.parser import HTMLParser
+          from zoneinfo import ZoneInfo
+
+          OFFICIAL_URL = "https://ceice.gva.es/es/web/rrhh-educacion/convocatoria-y-peticion-telematica"
+          UA = "PlazasDocentesCV-ServerCheck/1.0 (GitHub Actions)"
+          FEED_PATH = "feed/latest.json"
+
+          FORBIDDEN_TEXT = [
+              "definitiv", "resultado", "adjudicado", "participantes",
+              "admitidos", "excluidos", "bolsa", "calendario",
+              "baremo", "resolucion", "renuncia"
+          ]
+          FORBIDDEN_URL = ["adj_def", "definit", "result", "particip", "adjudicats"]
+
+          def norm(s: str) -> str:
+              s = s.lower()
+              for a, b in [("á","a"),("à","a"),("é","e"),("è","e"),("í","i"),("ì","i"),("ó","o"),("ò","o"),("ú","u"),("ù","u")]:
+                  s = s.replace(a, b)
+              return re.sub(r"\s+", " ", s).strip()
+
+          class LinkParser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.in_a = False
+                  self.href = ""
+                  self.text_parts = []
+                  self.links = []
+
+              def handle_starttag(self, tag, attrs):
+                  if tag.lower() == "a":
+                      d = dict(attrs)
+                      href = d.get("href", "").strip()
+                      if href:
+                          self.in_a = True
+                          self.href = href
+                          self.text_parts = []
+
+              def handle_data(self, data):
+                  if self.in_a:
+                      self.text_parts.append(data)
+
+              def handle_endtag(self, tag):
+                  if tag.lower() == "a" and self.in_a:
+                      self.links.append((self.href, "".join(self.text_parts).strip()))
+                      self.in_a = False
+                      self.href = ""
+                      self.text_parts = []
+
+          madrid_now = datetime.datetime.now(ZoneInfo("Europe/Madrid"))
+          today_iso = madrid_now.date().isoformat()
+
+          prev = {}
+          if os.path.exists(FEED_PATH):
+              try:
+                  with open(FEED_PATH, "r", encoding="utf-8") as f:
+                      prev = json.load(f)
+              except Exception:
+                  prev = {}
+
+          # Si hoy ya se detectó un documento nuevo, dejar de consultar la GVA hasta el próximo día activo
+          if prev.get("publishedDateMadrid") == today_iso and prev.get("status") == "FOUND":
+              print(f"Ya se publicó hoy ({today_iso}); sin consultas extra a GVA.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write("changed=false\n")
+              raise SystemExit(0)
+
+          req = urllib.request.Request(OFFICIAL_URL, headers={
+              "User-Agent": UA,
+              "Accept": "text/html,application/xhtml+xml",
+              "Accept-Language": "es-ES,es;q=0.9,ca;q=0.8",
+          })
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              html = resp.read().decode("utf-8", errors="replace")
+              final_url = resp.geturl()
+
+          parser = LinkParser()
+          parser.feed(html)
+
+          best = None
+          for href, text in parser.links:
+              abs_url = urllib.parse.urljoin(final_url, href)
+              if not abs_url.lower().startswith("https://"):
+                  continue
+              t_norm = norm(text)
+              u_low = abs_url.lower()
+              if any(w in t_norm for w in FORBIDDEN_TEXT):
+                  continue
+              if any(w in u_low for w in FORBIDDEN_URL):
+                  continue
+              if ".pdf" not in u_low and "/documents/" not in u_low:
+                  continue
+              score = 0
+              if "listado provisional de puestos ofertados" in t_norm:
+                  score += 100
+              if "maestros" in t_norm and "secundaria" in t_norm:
+                  score += 40
+              if "puestos ofertados" in t_norm and "provisional" in t_norm:
+                  score += 60
+              if "llistat provisional de llocs oferits" in t_norm:
+                  score += 90
+              if "pue_prov" in u_low:
+                  score += 50
+              if score < 60:
+                  continue
+              if best is None or score > best[0]:
+                  best = (score, abs_url, text)
+
+          if best is None:
+              new_data = {
+                  "checkedAt": madrid_now.isoformat(timespec="seconds"),
+                  "status": "NOT_FOUND",
+                  "reason": "Sin enlace provisional de puestos ofertados en la web oficial.",
+                  "pdfUrl": prev.get("pdfUrl", ""),
+                  "etag": prev.get("etag", ""),
+                  "lastModified": prev.get("lastModified", ""),
+                  "contentLength": prev.get("contentLength", -1),
+                  "publishedDateMadrid": prev.get("publishedDateMadrid", ""),
+              }
+          else:
+              _, pdf_url, anchor_text = best
+              file_name = pdf_url.rsplit("/", 1)[-1].split("?", 1)[0] or "pue_prov.pdf"
+              etag = ""
+              last_mod = ""
+              content_len = -1
+              try:
+                  head_req = urllib.request.Request(pdf_url, method="HEAD", headers={"User-Agent": UA})
+                  with urllib.request.urlopen(head_req, timeout=20) as hr:
+                      etag = hr.headers.get("ETag", "") or ""
+                      last_mod = hr.headers.get("Last-Modified", "") or ""
+                      cl = hr.headers.get("Content-Length", "")
+                      content_len = int(cl) if cl and cl.isdigit() else -1
+              except Exception:
+                  pass
+
+              ctx_date = ""
+              m = re.search(r"(\d{2})(\d{2})(\d{2})_pue_prov", pdf_url, re.IGNORECASE)
+              if m:
+                  y, mo, d = 2000 + int(m.group(1)), int(m.group(2)), int(m.group(3))
+                  if 1 <= mo <= 12 and 1 <= d <= 31:
+                      ctx_date = f"{y:04d}-{mo:02d}-{d:02d}"
+
+              is_new = (
+                  pdf_url != prev.get("pdfUrl", "") or
+                  (etag and etag != prev.get("etag", "")) or
+                  (content_len > 0 and content_len != prev.get("contentLength", -1))
+              )
+              new_data = {
+                  "checkedAt": madrid_now.isoformat(timespec="seconds"),
+                  "status": "FOUND",
+                  "pdfUrl": pdf_url,
+                  "fileName": file_name,
+                  "anchorText": anchor_text,
+                  "contextDateIso": ctx_date,
+                  "etag": etag,
+                  "lastModified": last_mod,
+                  "contentLength": content_len,
+                  "publishedDateMadrid": today_iso if is_new else prev.get("publishedDateMadrid", ""),
+              }
+
+          def fingerprint(d):
+              return (
+                  d.get("status", ""),
+                  d.get("pdfUrl", ""),
+                  d.get("etag", ""),
+                  d.get("lastModified", ""),
+                  d.get("contentLength", -1),
+                  d.get("publishedDateMadrid", ""),
+              )
+
+          changed = (not os.path.exists(FEED_PATH)) or (fingerprint(new_data) != fingerprint(prev))
+          if changed:
+              os.makedirs("feed", exist_ok=True)
+              with open(FEED_PATH, "w", encoding="utf-8") as f:
+                  json.dump(new_data, f, ensure_ascii=False, indent=2)
+              print("Actualizado latest.json:", new_data["status"], new_data.get("pdfUrl", ""))
+          else:
+              print("Sin novedades en GVA; no se escribe commit innecesario.")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"changed={'true' if changed else 'false'}\n")
+              out.write(f"is_new={'true' if (new_data.get('status') == 'FOUND' and new_data.get('publishedDateMadrid') == today_iso and changed) else 'false'}\n")
+              out.write(f"pdf_url={new_data.get('pdfUrl', '')}\n")
+              out.write(f"file_name={new_data.get('fileName', '')}\n")
+          PY
+
+      - name: Publicar latest.json en rama gva-feed
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          cd feed
+          git add latest.json
+          git commit -m "chore(gva-feed): actualizar estado GVA"
+          git push -u origin gva-feed
+
+      - name: Enviar aviso push opcional (ntfy.sh gratis, sin API key)
+        if: steps.check.outputs.is_new == 'true'
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          PDF_URL: ${{ steps.check.outputs.pdf_url }}
+          FILE_NAME: ${{ steps.check.outputs.file_name }}
+        run: |
+          if [ -z "$NTFY_TOPIC" ]; then
+            echo "Secreto NTFY_TOPIC no configurado; se omite el aviso push externo."
+            exit 0
+          fi
+          curl -fsS \
+            -H "Title: Nuevo listado GVA publicado" \
+            -H "Priority: high" \
+            -H "Tags: school,page_facing_up" \
+            -H "Click: ${PDF_URL}" \
+            -d "Ya está disponible ${FILE_NAME}. Abre Plazas Docentes CV para descargarlo y filtrar solo las hojas útiles." \
+            "https://ntfy.sh/${NTFY_TOPIC}"

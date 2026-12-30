@@ -43,7 +43,7 @@ jobs:
         run: |
           echo "ANDROID_HOME=${ANDROID_HOME:-<vacío>}"
           echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-<vacío>}"
-          for f in gradlew gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties app/build.gradle.kts debug.keystore.base64; do
+          for f in gradlew gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties app/build.gradle.kts; do
             if [ -f "$f" ]; then
               echo "OK: $f"
             else

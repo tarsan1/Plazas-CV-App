@@ -130,14 +130,6 @@ jobs:
           ACTIVE_SHA=$(get_sha1 debug.keystore)
           echo "signing_sha1=${ACTIVE_SHA}" >> "$GITHUB_OUTPUT"
           echo "Firma activa APK SHA-1: ${ACTIVE_SHA}"
-          if [ -n "$KEYSTORE_SECRET" ] && [ "$REPO_USED" = true ]; then
-            printf '%s' "$KEYSTORE_SECRET" | tr -d '\r\n ' | base64 -d > /tmp/sec_debug.keystore 2>/dev/null || true
-            SEC_SHA=$(get_sha1 /tmp/sec_debug.keystore)
-            rm -f /tmp/sec_debug.keystore
-            if [ -n "$SEC_SHA" ] && [ "$SEC_SHA" != "$ACTIVE_SHA" ]; then
-              echo "::warning::El secret DEBUG_KEYSTORE_BASE64 ($SEC_SHA) no coincide con app/google-services.json ($ACTIVE_SHA); se usó la clave del repositorio para no romper Google Sign-In ni futuras actualizaciones."
-            fi
-          fi
 
       - name: Dar permisos de ejecución a Gradle Wrapper
         run: chmod +x gradlew

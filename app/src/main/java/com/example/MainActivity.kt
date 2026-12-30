@@ -449,6 +449,7 @@ class MainActivity : ComponentActivity() {
                                 onSyncGeo = vm::syncGeoCatalogs,
                                 onCheckUpdate = { src -> vm.checkForAppUpdate(manual = true, sourceOverride = src) },
                                 cloudUserEmail = activeUser?.email ?: activeUser?.displayName ?: activeUser?.uid,
+                                cloudUserUid = activeUser?.uid,
                                 cloudState = cloudStateSnapshot,
                                 isCloudSyncing = isCloudSyncing,
                                 historicalImportState = historicalStateSnapshot,

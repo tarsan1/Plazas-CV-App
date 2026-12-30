@@ -52,7 +52,9 @@ sealed class MemoryPdfParseResult {
         val plazas: List<ExtractedPlaza>,
         val source: String,
         val etag: String? = null,
-        val lastModifiedHeader: String? = null
+        val lastModifiedHeader: String? = null,
+        val tipoDocumento: String = "PUESTOS_PROVISIONALES",
+        val caracter: String = "PROVISIONAL"
     ) : MemoryPdfParseResult()
 
     data class NoChanges(val message: String) : MemoryPdfParseResult()
@@ -249,6 +251,84 @@ class AppRepository(
                     )
                 } catch (e: Exception) {
                     MemoryPdfParseResult.Error("Error analizando PDF: ${e.message ?: "error desconocido"}")
+                } finally {
+                    tempFile.delete()
+                }
+            }
+        }
+    }
+
+    /**
+     * Checks GVA Resolución (ceice.gva.es/es/web/rrhh-educacion/resolucion) for the latest
+     * Maestros adjudication PDF (lis_mae) and extracts anonymized adjudicated plazas in RAM.
+     */
+    suspend fun fetchAndParseResolucionPdf(
+        existingShas: Set<String> = emptySet(),
+        latestResPdfUrl: String? = null,
+        latestEtag: String? = null,
+        latestLastMod: String? = null
+    ): MemoryPdfParseResult = withContext(Dispatchers.IO) {
+        val settings = prefs.getCurrent()
+        if (!isNetworkAvailable(settings.wifiOnly)) {
+            return@withContext MemoryPdfParseResult.NoChanges("Sin red para comprobar resolución.")
+        }
+        val discovery = scraper.discoverResolucionMaestrosLink()
+        when (discovery) {
+            is ScrapeDiscoveryResult.NotFound -> MemoryPdfParseResult.NoChanges(discovery.reason)
+            is ScrapeDiscoveryResult.Error -> MemoryPdfParseResult.NoChanges(discovery.message)
+            is ScrapeDiscoveryResult.Found -> {
+                val link = discovery.link
+                val head = scraper.headCheckPdf(link.url)
+                if (!latestResPdfUrl.isNullOrBlank() && latestResPdfUrl == link.url) {
+                    val sameEtag = !head.etag.isNullOrBlank() && head.etag == latestEtag
+                    val sameLastMod = !head.lastModified.isNullOrBlank() && head.lastModified == latestLastMod
+                    if (sameEtag || sameLastMod) {
+                        return@withContext MemoryPdfParseResult.NoChanges("Resolución Maestros sin cambios.")
+                    }
+                }
+                val tempFile = File(context.cacheDir, "mem_res_${System.currentTimeMillis()}.pdf")
+                try {
+                    val dl = scraper.downloadPdfToTemp(link.url, tempFile)
+                    if (!dl.success || dl.file == null) {
+                        return@withContext MemoryPdfParseResult.Error(
+                            dl.errorMessage ?: "Fallo al descargar resolución Maestros."
+                        )
+                    }
+                    val sha = GvaPdfExtractor.sha256(dl.file)
+                    if (sha in existingShas) {
+                        return@withContext MemoryPdfParseResult.NoChanges("Resolución Maestros ya guardada.")
+                    }
+                    val equivalences = database.especialidadDao().getAll()
+                        .filter { it.codigo in SpecialtyDefaults.ALLOWED_CODES }
+                        .ifEmpty { SpecialtyDefaults.initialEquivalences() }
+                    val result = pdfExtractor.extractResolucionMaestrosFromFile(
+                        file = dl.file,
+                        equivalences = equivalences,
+                        fallbackDate = link.contextDateIso.orEmpty()
+                    )
+                    if (result is PdfExtractionResult.Failure) {
+                        return@withContext MemoryPdfParseResult.Error(result.message)
+                    }
+                    val ok = result as PdfExtractionResult.Success
+                    val filtered = ok.targetPlazas.filter { it.especialidadCodigo in SpecialtyDefaults.ALLOWED_CODES }
+                    val usefulPages = filtered.map { it.pdfPage }.filter { it >= 1 }.distinct().size
+                    MemoryPdfParseResult.Parsed(
+                        sha256 = sha,
+                        fechaAdjudicacion = ok.fechaAdjudicacion,
+                        fechaDocumento = ok.fechaDocumento,
+                        titulo = ok.titulo,
+                        pdfUrl = link.url,
+                        pageCount = if (usefulPages > 0) usefulPages else ok.pageCount,
+                        totalRowsDetected = ok.totalRowsDetected,
+                        plazas = filtered,
+                        source = "WEB_RESOLUCION_MANUAL",
+                        etag = dl.etag ?: head.etag,
+                        lastModifiedHeader = dl.lastModified ?: head.lastModified,
+                        tipoDocumento = "ADJUDICACION_MAESTROS",
+                        caracter = "DEFINITIVO"
+                    )
+                } catch (e: Exception) {
+                    MemoryPdfParseResult.Error("Error analizando resolución: ${e.message ?: "error desconocido"}")
                 } finally {
                     tempFile.delete()
                 }

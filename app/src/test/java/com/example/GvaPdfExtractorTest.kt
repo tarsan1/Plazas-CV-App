@@ -208,5 +208,60 @@ class GvaPdfExtractorTest {
             nonMatchOut.delete()
         }
     }
+
+    @Test
+    fun extractResolucionMaestrosAnonymizesAndFiltersTargetSpecialties() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val extractor = GvaPdfExtractor(context)
+        val eq = SpecialtyDefaults.initialEquivalences()
+
+        val baos = java.io.ByteArrayOutputStream()
+        com.tom_roush.pdfbox.pdmodel.PDDocument().use { doc ->
+            val page = com.tom_roush.pdfbox.pdmodel.PDPage(com.tom_roush.pdfbox.pdmodel.common.PDRectangle.A4)
+            doc.addPage(page)
+            com.tom_roush.pdfbox.pdmodel.PDPageContentStream(doc, page).use { cs ->
+                val font = com.tom_roush.pdfbox.pdmodel.font.PDType1Font.HELVETICA
+                fun writeAt(x: Float, y: Float, txt: String) {
+                    cs.beginText()
+                    cs.setFont(font, 9f)
+                    cs.newLineAtOffset(x, y)
+                    cs.showText(txt)
+                    cs.endText()
+                }
+                writeAt(40f, 780f, "RESOLUCION DE ADJUDICACION DIA 15/12/2026")
+                // Card 1: Target specialty 128 Adjudicat with PII on far left (< 0.115 width)
+                writeAt(15f, 730f, "12345678A GARCIA PEREZ")
+                writeAt(200f, 730f, "128/EDUCACION PRIMARIA")
+                writeAt(200f, 716f, "501234 VALENCIA (46001234) CEIP CERVANTES")
+                writeAt(200f, 702f, "VACANT  25 hores")
+                writeAt(440f, 702f, "Adjudicat")
+                // Card 2: No adjudicat -> must NOT be included
+                writeAt(200f, 670f, "120/EDUCACION INFANTIL")
+                writeAt(200f, 656f, "509999 ALICANTE (03005678) CEIP AZORIN")
+                writeAt(440f, 656f, "No adjudicat")
+                // Card 3: Secundaria 204 Adjudicat -> must NOT be included
+                writeAt(200f, 620f, "204/MATEMATICAS")
+                writeAt(200f, 606f, "508888 CASTELLON (12004321) IES RIBALTA")
+                writeAt(440f, 606f, "Adjudicat")
+            }
+            doc.save(baos)
+        }
+
+        val res = extractor.extractResolucionMaestrosFromBytes(
+            bytes = baos.toByteArray(),
+            equivalences = eq,
+            fallbackDate = "2026-12-15"
+        )
+        assertTrue("Expected Success, got $res", res is PdfExtractionResult.Success)
+        val ok = res as PdfExtractionResult.Success
+        assertEquals("ok=$ok", "2026-12-15", ok.fechaAdjudicacion)
+        assertEquals("ok=$ok", 1, ok.targetPlazas.size)
+        val p = ok.targetPlazas.first()
+        assertEquals("128", p.especialidadCodigo)
+        assertEquals("46001234", p.centroCodigo)
+        assertEquals("501234", p.lloc)
+        assertEquals("ADJUDICADA", p.situacionPlaza)
+        assertTrue("Must contain zero DNI or PII", !p.observaciones.contains("12345678A") && !p.centroNombre.contains("GARCIA"))
+    }
 }
 

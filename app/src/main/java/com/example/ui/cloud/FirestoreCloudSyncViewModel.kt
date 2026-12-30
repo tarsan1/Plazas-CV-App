@@ -120,7 +120,9 @@ class FirestoreCloudSyncViewModel(
             source = parsed.source,
             plazas = parsed.plazas,
             etag = parsed.etag,
-            lastModifiedHeader = parsed.lastModifiedHeader
+            lastModifiedHeader = parsed.lastModifiedHeader,
+            tipoDocumento = parsed.tipoDocumento,
+            caracter = parsed.caracter
         )
     }
 

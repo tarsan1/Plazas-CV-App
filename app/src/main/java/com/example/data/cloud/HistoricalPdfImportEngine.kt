@@ -99,20 +99,63 @@ class HistoricalPdfImportEngine(
         val (fullText, pageCount) = rawTextAndPages
         val isProvisionalTable = entry.docType == "PUESTOS_PROVISIONALES" ||
             entry.fileName.contains("pue_prov", ignoreCase = true)
+        val isResolucionMaestros = entry.docType == "ADJUDICACION_MAESTROS" ||
+            entry.fileName.contains("lis_mae", ignoreCase = true)
 
-        val deterministicResult = if (isProvisionalTable) {
-            pdfExtractor.extractFromBytes(bytes, SpecialtyDefaults.initialEquivalences())
-        } else null
+        val headerSample = fullText.take(2500).lowercase()
+        if ("difícil cobertura" in headerSample || "dificil cobertura" in headerSample) {
+            return@withContext HistoricalImportItemState(
+                entry = entry,
+                status = HistoricalImportStatus.EXCLUDED_NON_MAESTROS,
+                resolvedUrl = resolvedUrl,
+                sha256 = sha256,
+                aiAnalyzed = false,
+                message = "Excluido: PDF de difícil cobertura (no se guarda en la base de datos)."
+            )
+        }
+
+        val deterministicResult = when {
+            isProvisionalTable -> pdfExtractor.extractFromBytes(bytes, SpecialtyDefaults.initialEquivalences())
+            isResolucionMaestros -> pdfExtractor.extractResolucionMaestrosFromBytes(
+                bytes = bytes,
+                equivalences = SpecialtyDefaults.initialEquivalences(),
+                fallbackDate = entry.declaredDate
+            )
+            else -> null
+        }
 
         val deterministicOk = deterministicResult as? PdfExtractionResult.Success
         val needsAiRows = deterministicOk == null || deterministicOk.targetPlazas.isEmpty()
 
-        onStatus(HistoricalImportStatus.ANALYZING_AI, "Analizando ${entry.fileName} con IA…")
-        val aiDoc = aiAnalyzer.analyzeDocument(
-            entry = entry,
-            sampleText = fullText,
-            extractRowsWithAi = needsAiRows
-        )
+        onStatus(HistoricalImportStatus.ANALYZING_AI, "Analizando ${entry.fileName}…")
+        var usedAi = true
+        val aiDoc = try {
+            aiAnalyzer.analyzeDocument(
+                entry = entry,
+                sampleText = fullText,
+                extractRowsWithAi = needsAiRows
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (deterministicOk == null) throw e
+            usedAi = false
+            val defaultType = if (isResolucionMaestros) "ADJUDICACION_MAESTROS" else entry.docType.ifBlank { "PUESTOS_PROVISIONALES" }
+            val defaultCar = if (isResolucionMaestros) "DEFINITIVO" else entry.caracter.ifBlank { "PROVISIONAL" }
+            AiAnalyzedDocument(
+                esMaestros = true,
+                cuerpoDocente = "CUERPO DE MAESTROS",
+                tipoProcedimiento = entry.procedure.ifBlank { "CONTINUA" },
+                tipoDocumento = defaultType,
+                caracter = defaultCar,
+                fechaAdjudicacion = deterministicOk.fechaAdjudicacion.ifBlank { entry.declaredDate },
+                fechaPublicacion = deterministicOk.fechaDocumento.ifBlank { deterministicOk.fechaAdjudicacion }.ifBlank { entry.declaredDate },
+                titulo = deterministicOk.titulo,
+                resumen = "Extracción automática (${deterministicOk.targetPlazas.size} plazas de las 4 especialidades).",
+                notaValidacion = entry.note,
+                extractedRows = emptyList()
+            )
+        }
 
         if (!aiDoc.esMaestros) {
             return@withContext HistoricalImportItemState(
@@ -120,14 +163,11 @@ class HistoricalPdfImportEngine(
                 status = HistoricalImportStatus.EXCLUDED_NON_MAESTROS,
                 resolvedUrl = resolvedUrl,
                 sha256 = sha256,
-                aiAnalyzed = true,
+                aiAnalyzed = usedAi,
                 message = "Excluido por IA: ${aiDoc.cuerpoDocente}. ${aiDoc.resumen}".trim()
             )
         }
-        val headerSample = fullText.take(2500).lowercase()
         if (aiDoc.tipoProcedimiento == "DIFICIL_COBERTURA" ||
-            "difícil cobertura" in headerSample ||
-            "dificil cobertura" in headerSample ||
             "difícil cobertura" in aiDoc.titulo.lowercase()
         ) {
             return@withContext HistoricalImportItemState(
@@ -135,13 +175,31 @@ class HistoricalPdfImportEngine(
                 status = HistoricalImportStatus.EXCLUDED_NON_MAESTROS,
                 resolvedUrl = resolvedUrl,
                 sha256 = sha256,
-                aiAnalyzed = true,
+                aiAnalyzed = usedAi,
                 message = "Excluido: PDF de difícil cobertura (no se guarda en la base de datos)."
             )
         }
 
+        val finalAdjDate = normalizeIsoDate(
+            deterministicOk?.fechaAdjudicacion,
+            aiDoc.fechaAdjudicacion,
+            entry.declaredDate
+        )
+        val finalPubDate = normalizeIsoDate(
+            aiDoc.fechaPublicacion,
+            deterministicOk?.fechaDocumento,
+            finalAdjDate
+        )
+        val resolvedDocType = aiDoc.tipoDocumento.ifBlank {
+            if (isResolucionMaestros) "ADJUDICACION_MAESTROS" else entry.docType.ifBlank { "OTRO" }
+        }
+        val resolvedCaracter = aiDoc.caracter.ifBlank {
+            if (isResolucionMaestros) "DEFINITIVO" else entry.caracter.ifBlank { "PROVISIONAL" }
+        }
+
         val finalRows: List<Map<String, Any>> = if (deterministicOk != null && deterministicOk.targetPlazas.isNotEmpty()) {
             deterministicOk.targetPlazas.map { p ->
+                val isAdj = isResolucionMaestros || p.situacionPlaza.equals("ADJUDICADA", ignoreCase = true)
                 val jornada = if (p.horasInferidaCompleta || p.horas >= 22.99) "COMPLETA" else "PARCIAL"
                 mapOf<String, Any>(
                     "dedupKey" to p.dedupKey,
@@ -166,15 +224,15 @@ class HistoricalPdfImportEngine(
                     "observaciones" to p.observaciones.replace(DNI_NIE_REGEX, "[redacted]").trim(),
                     "tipoPlaza" to p.tipoPlaza,
                     "esSustitucionConfirmada" to p.esSustitucionConfirmada,
-                    "fueAdjudicada" to false,
+                    "fueAdjudicada" to isAdj,
                     "esAnonimizado" to true,
                     "numeroOrden" to p.pdfRowNumber.toString(),
-                    "situacionPlaza" to "OFERTADA",
+                    "situacionPlaza" to if (isAdj) "ADJUDICADA" else "OFERTADA",
                     "tipoProcedimiento" to aiDoc.tipoProcedimiento,
-                    "tipoDocumento" to aiDoc.tipoDocumento,
-                    "caracter" to aiDoc.caracter,
-                    "fechaAdjudicacion" to (deterministicOk.fechaAdjudicacion.ifBlank { aiDoc.fechaAdjudicacion }),
-                    "fechaPublicacion" to aiDoc.fechaPublicacion,
+                    "tipoDocumento" to resolvedDocType,
+                    "caracter" to resolvedCaracter,
+                    "fechaAdjudicacion" to finalAdjDate,
+                    "fechaPublicacion" to finalPubDate,
                     "urlOriginal" to resolvedUrl,
                     "nombreArchivo" to entry.fileName,
                     "pdfPage" to p.pdfPage,
@@ -185,10 +243,6 @@ class HistoricalPdfImportEngine(
             aiDoc.extractedRows
         }
 
-        val finalAdjDate = (deterministicOk?.fechaAdjudicacion?.takeIf { it.isNotBlank() }
-            ?: aiDoc.fechaAdjudicacion.takeIf { it.isNotBlank() }
-            ?: entry.declaredDate)
-        val finalPubDate = aiDoc.fechaPublicacion.ifBlank { finalAdjDate }
         val totalRowsInPdf = deterministicOk?.totalRowsDetected ?: finalRows.size
 
         onStatus(HistoricalImportStatus.SAVING, "Guardando ${finalRows.size} registros en Firestore…")
@@ -198,17 +252,17 @@ class HistoricalPdfImportEngine(
             fechaAdjudicacion = finalAdjDate,
             fechaDocumento = finalPubDate,
             fechaPublicacion = finalPubDate,
-            titulo = aiDoc.titulo.ifBlank { "${entry.docType} $finalAdjDate" },
+            titulo = aiDoc.titulo.ifBlank { "$resolvedDocType $finalAdjDate" },
             pdfUrl = resolvedUrl,
             nombreArchivo = entry.fileName,
             pageCount = pageCount,
-            source = "HISTORICO_IA_APP",
+            source = if (usedAi) "HISTORICO_IA_APP" else "HISTORICO_APP",
             tipoProcedimiento = aiDoc.tipoProcedimiento,
-            tipoDocumento = aiDoc.tipoDocumento,
-            caracter = aiDoc.caracter,
+            tipoDocumento = resolvedDocType,
+            caracter = resolvedCaracter,
             cuerpoDocente = aiDoc.cuerpoDocente,
             esDificilCobertura = aiDoc.tipoProcedimiento == "DIFICIL_COBERTURA",
-            aiAnalyzed = true,
+            aiAnalyzed = usedAi,
             aiSummary = aiDoc.resumen,
             notaValidacion = listOf(entry.note, aiDoc.notaValidacion).filter { it.isNotBlank() }.joinToString(" · "),
             totalRowsInPdf = totalRowsInPdf,
@@ -224,7 +278,7 @@ class HistoricalPdfImportEngine(
                         entry = entry,
                         status = HistoricalImportStatus.DUPLICATE,
                         plazasSaved = 0,
-                        aiAnalyzed = true,
+                        aiAnalyzed = usedAi,
                         resolvedUrl = resolvedUrl,
                         sha256 = sha256,
                         message = res.message
@@ -234,10 +288,10 @@ class HistoricalPdfImportEngine(
                         entry = entry,
                         status = HistoricalImportStatus.SAVED,
                         plazasSaved = res.uploadedPlazas,
-                        aiAnalyzed = true,
+                        aiAnalyzed = usedAi,
                         resolvedUrl = resolvedUrl,
                         sha256 = sha256,
-                        message = "${aiDoc.tipoDocumento} (${aiDoc.caracter}) · ${res.uploadedPlazas} filas."
+                        message = "$resolvedDocType ($resolvedCaracter) · ${res.uploadedPlazas} filas."
                     )
                 }
             },
@@ -247,11 +301,20 @@ class HistoricalPdfImportEngine(
                     status = HistoricalImportStatus.ERROR,
                     resolvedUrl = resolvedUrl,
                     sha256 = sha256,
-                    aiAnalyzed = true,
+                    aiAnalyzed = usedAi,
                     message = err.localizedMessage ?: "Error al guardar en Firestore."
                 )
             }
         )
+    }
+
+    private fun normalizeIsoDate(vararg candidates: String?): String {
+        val isoRegex = Regex("""^\d{4}-\d{2}-\d{2}$""")
+        for (c in candidates) {
+            val trimmed = c?.trim().orEmpty()
+            if (isoRegex.matches(trimmed)) return trimmed
+        }
+        return "2020-01-01"
     }
 
     private data class DownloadOutcome(

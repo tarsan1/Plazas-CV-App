@@ -45,12 +45,13 @@ data class ConvocatoriaCloudDoc(
 ) {
     @Suppress("UNCHECKED_CAST")
     fun toCreateMap(): Map<String, Any> {
+        val safeAdj = fechaAdjudicacion.trim().take(32).let { if (it.length >= 8) it else "2020-01-01" }
         val raw = mapOf<String, Any?>(
             "userId" to userId,
             "sha256" to sha256,
-            "fechaAdjudicacion" to fechaAdjudicacion,
-            "fechaDocumento" to fechaDocumento,
-            "titulo" to titulo.take(300).ifBlank { "Convocatoria $fechaAdjudicacion" },
+            "fechaAdjudicacion" to safeAdj,
+            "fechaDocumento" to fechaDocumento.trim().take(64),
+            "titulo" to titulo.take(300).ifBlank { "Convocatoria $safeAdj" },
             "pdfUrl" to pdfUrl?.take(1000)?.takeIf { it.isNotBlank() },
             "pageCount" to pageCount.coerceIn(0, 5000),
             "versionNumber" to versionNumber.coerceIn(1, 1000),

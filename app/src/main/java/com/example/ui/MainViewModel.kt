@@ -341,7 +341,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             totalRowsInPdf = parsed.totalRowsDetected,
             matchingRowsExtracted = parsed.plazas.size,
             etag = parsed.etag,
-            lastModifiedHeader = parsed.lastModifiedHeader
+            lastModifiedHeader = parsed.lastModifiedHeader,
+            tipoDocumento = parsed.tipoDocumento,
+            caracter = parsed.caracter
         )
         val centrosMap = LinkedHashMap<String, CentroEntity>()
         val plazas = parsed.plazas.mapIndexed { idx, p ->
@@ -829,34 +831,74 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val activeHistory = overlays.value.cloudLiveHistory ?: overlays.value.temporarySessionHistory
             val existingShas = activeHistory?.convocatorias?.map { it.pdfSha256 }?.toSet().orEmpty()
-            val latestConv = activeHistory?.convocatorias?.firstOrNull { it.isActiveVersion }
-            val result = repo.fetchAndParseOfficialPdf(
+            val latestProvConv = activeHistory?.convocatorias?.firstOrNull {
+                it.isActiveVersion && it.tipoDocumento != "ADJUDICACION_MAESTROS" && it.tipoDocumento != "ANEXO_ADJUDICACION"
+            }
+            val latestResConv = activeHistory?.convocatorias?.firstOrNull {
+                it.isActiveVersion && it.tipoDocumento == "ADJUDICACION_MAESTROS"
+            }
+
+            val provResult = repo.fetchAndParseOfficialPdf(
                 existingShas = existingShas,
-                latestPdfUrl = latestConv?.pdfUrl,
-                latestEtag = latestConv?.etag,
-                latestLastMod = latestConv?.lastModifiedHeader,
-                latestDisplayDate = latestConv?.let { MadridTime.formatDisplayDate(it.fechaAdjudicacion) }
+                latestPdfUrl = latestProvConv?.pdfUrl,
+                latestEtag = latestProvConv?.etag,
+                latestLastMod = latestProvConv?.lastModifiedHeader,
+                latestDisplayDate = latestProvConv?.let { MadridTime.formatDisplayDate(it.fechaAdjudicacion) }
             )
-            val msg = when (result) {
-                is MemoryPdfParseResult.NoChanges -> result.message
-                is MemoryPdfParseResult.Error -> result.message
-                is MemoryPdfParseResult.Parsed -> {
-                    val uploader = uploadParsedToFirestore
-                    if (uploader != null) {
-                        val uploadRes = uploader.invoke(result)
+            val resResult = repo.fetchAndParseResolucionPdf(
+                existingShas = existingShas,
+                latestResPdfUrl = latestResConv?.pdfUrl,
+                latestEtag = latestResConv?.etag,
+                latestLastMod = latestResConv?.lastModifiedHeader
+            )
+
+            val uploader = uploadParsedToFirestore
+            val messages = mutableListOf<String>()
+
+            if (provResult is MemoryPdfParseResult.Parsed) {
+                if (uploader != null) {
+                    val uploadRes = uploader.invoke(provResult)
+                    messages.add(
                         uploadRes.fold(
                             onSuccess = { summary ->
                                 container.prefs.update { it.copy(lastPublishedDateIso = MadridTime.todayIso()) }
                                 summary.message
                             },
                             onFailure = { err ->
-                                "Leído en memoria (${result.plazas.size} plazas), pero falló subir a Firestore: ${friendlyFirestoreMessage(err)}"
+                                "Leído en memoria (${provResult.plazas.size} plazas), pero falló subir a Firestore: ${friendlyFirestoreMessage(err)}"
                             }
                         )
-                    } else {
-                        overlays.update { it.copy(temporarySessionHistory = parsedToMemoryHistory(result)) }
-                        "Leídas ${result.plazas.size} plazas solo en memoria (no guardado en el móvil). Inicia sesión con Google para guardarlas en Firestore."
-                    }
+                    )
+                } else {
+                    overlays.update { it.copy(temporarySessionHistory = parsedToMemoryHistory(provResult)) }
+                    messages.add("Leídas ${provResult.plazas.size} plazas solo en memoria. Inicia sesión con Google para guardarlas en Firestore.")
+                }
+            }
+
+            if (resResult is MemoryPdfParseResult.Parsed) {
+                if (uploader != null) {
+                    val uploadRes = uploader.invoke(resResult)
+                    messages.add(
+                        uploadRes.fold(
+                            onSuccess = { "Resolución Maestros: ${it.uploadedPlazas} adjudicadas guardadas en Firestore." },
+                            onFailure = { err ->
+                                "Resolución leída (${resResult.plazas.size} adj.), pero falló subir a Firestore: ${friendlyFirestoreMessage(err)}"
+                            }
+                        )
+                    )
+                } else if (provResult !is MemoryPdfParseResult.Parsed) {
+                    overlays.update { it.copy(temporarySessionHistory = parsedToMemoryHistory(resResult)) }
+                    messages.add("Resolución Maestros leída (${resResult.plazas.size} adjudicadas) en memoria.")
+                }
+            }
+
+            val msg = if (messages.isNotEmpty()) {
+                messages.joinToString(" · ")
+            } else {
+                when (provResult) {
+                    is MemoryPdfParseResult.NoChanges -> provResult.message
+                    is MemoryPdfParseResult.Error -> provResult.message
+                    is MemoryPdfParseResult.Parsed -> ""
                 }
             }
             overlays.update { it.copy(isCheckingWeb = false, statusMessage = msg) }

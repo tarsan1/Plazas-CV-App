@@ -142,6 +142,391 @@ class GvaPdfExtractor(private val context: Context? = null) {
         return extractFromStream(bytes.inputStream(), equivalences, sha)
     }
 
+    fun extractResolucionMaestrosFromFile(
+        file: File,
+        equivalences: List<EspecialidadEquivalenciaEntity>,
+        fallbackDate: String = ""
+    ): PdfExtractionResult {
+        if (!file.exists() || file.length() == 0L) {
+            return PdfExtractionResult.Failure("El archivo PDF está vacío o no existe.")
+        }
+        val sha = sha256(file)
+        return try {
+            file.inputStream().use { input ->
+                extractResolucionMaestrosFromStream(input, equivalences, sha, fallbackDate)
+            }
+        } catch (e: Exception) {
+            PdfExtractionResult.Failure("No se pudo leer el PDF de resolución: ${e.message ?: "error desconocido"}")
+        }
+    }
+
+    fun extractResolucionMaestrosFromBytes(
+        bytes: ByteArray,
+        equivalences: List<EspecialidadEquivalenciaEntity>,
+        fallbackDate: String = ""
+    ): PdfExtractionResult {
+        if (bytes.isEmpty()) {
+            return PdfExtractionResult.Failure("El archivo PDF descargado está vacío.")
+        }
+        val sha = sha256(bytes)
+        return extractResolucionMaestrosFromStream(bytes.inputStream(), equivalences, sha, fallbackDate)
+    }
+
+    /**
+     * Deterministically extracts STRICTLY ANONYMIZED adjudicated Maestros positions ('Adjudicat')
+     * for the 4 target specialties (120, 121, 128, 153) across ALL pages of a GVA *_lis_mae*.pdf.
+     * Personal names, surnames, DNI, NIF and NIE are never stored.
+     */
+    fun extractResolucionMaestrosFromStream(
+        inputStream: InputStream,
+        equivalences: List<EspecialidadEquivalenciaEntity>,
+        precomputedSha256: String? = null,
+        fallbackDate: String = ""
+    ): PdfExtractionResult {
+        ensurePdfBoxInitialized(context)
+
+        val allowed = com.example.data.db.SpecialtyDefaults.ALLOWED_CODES
+        val enabledMap = equivalences
+            .filter { it.enabled && it.codigo.trim().uppercase(Locale.ROOT) in allowed }
+            .associateBy { it.codigo.trim().uppercase(Locale.ROOT) }
+
+        val document: PDDocument = try {
+            PDDocument.load(inputStream)
+        } catch (e: Exception) {
+            return PdfExtractionResult.Failure(
+                "El PDF de resolución está dañado o no es válido (${e.message ?: e.javaClass.simpleName})."
+            )
+        }
+
+        document.use { doc ->
+            if (doc.isEncrypted) {
+                return PdfExtractionResult.Failure(
+                    "El PDF está protegido con contraseña y no puede leerse.",
+                    isEncrypted = true
+                )
+            }
+            val pageCount = doc.numberOfPages
+            if (pageCount <= 0) {
+                return PdfExtractionResult.Failure("El PDF no contiene páginas.")
+            }
+
+            var detectedAdjDate = ""
+            var detectedDocDate = ""
+            var totalAdjudicadas = 0
+            var totalCharsExtracted = 0
+            val extractedPlazas = mutableListOf<ExtractedPlaza>()
+            val dupCounter = mutableMapOf<String, Int>()
+            val warnings = mutableListOf<String>()
+
+            val plainPageStripper = PDFTextStripper().apply { sortByPosition = true }
+            val lineStripper = object : PDFTextStripper() {
+                var pageLines = mutableListOf<RawLine>()
+                private var currentY = Float.NaN
+                private var currentPageWidth = 595.3f
+                private val currentChunks = mutableListOf<GlyphChunk>()
+
+                init {
+                    sortByPosition = true
+                }
+
+                override fun startPage(page: PDPage?) {
+                    super.startPage(page)
+                    pageLines = mutableListOf()
+                    currentChunks.clear()
+                    currentY = Float.NaN
+                    val box = page?.cropBox ?: page?.mediaBox
+                    val rawW = box?.width ?: 595.3f
+                    val rawH = box?.height ?: 841.9f
+                    val rot = ((page?.rotation ?: 0) % 360 + 360) % 360
+                    val effectiveW = if (rot == 90 || rot == 270) rawH else rawW
+                    currentPageWidth = if (effectiveW > 1f) effectiveW else 595.3f
+                }
+
+                override fun writeString(text: String?, textPositions: MutableList<TextPosition>?) {
+                    if (textPositions.isNullOrEmpty()) return
+                    var chunkText = StringBuilder()
+                    var chunkStartX = -1f
+                    var lastEndX = -1f
+                    var chunkY = 0f
+
+                    fun commitChunk() {
+                        val s = chunkText.toString().trim()
+                        if (s.isNotEmpty() && chunkStartX >= 0f) {
+                            val ratio = (chunkStartX / currentPageWidth).coerceIn(0f, 1f)
+                            currentChunks.add(GlyphChunk(ratio, chunkY, s))
+                        }
+                        chunkText = StringBuilder()
+                        chunkStartX = -1f
+                        lastEndX = -1f
+                    }
+
+                    for (tp in textPositions) {
+                        val ch = tp.unicode ?: continue
+                        val x = tp.xDirAdj
+                        val y = tp.yDirAdj
+                        val w = tp.widthDirAdj
+
+                        if (!currentY.isNaN() && abs(y - currentY) > 2.6f) {
+                            commitChunk()
+                            if (currentChunks.isNotEmpty()) {
+                                pageLines.add(RawLine(currentY, currentChunks.toList()))
+                                currentChunks.clear()
+                            }
+                        }
+                        if (currentY.isNaN() || abs(y - currentY) > 2.6f) {
+                            currentY = y
+                        }
+
+                        val gap = if (lastEndX >= 0f) x - lastEndX else 0f
+                        if (chunkStartX >= 0f && gap > 2.8f) {
+                            commitChunk()
+                        } else if (chunkStartX >= 0f && gap > 1.15f && !chunkText.endsWith(" ") && !ch.startsWith(" ")) {
+                            chunkText.append(' ')
+                        }
+
+                        if (chunkStartX < 0f) {
+                            chunkStartX = x
+                            chunkY = y
+                        }
+                        chunkText.append(ch)
+                        lastEndX = x + w
+                    }
+                    commitChunk()
+                }
+
+                override fun endPage(page: PDPage?) {
+                    if (currentChunks.isNotEmpty()) {
+                        pageLines.add(RawLine(currentY, currentChunks.toList()))
+                        currentChunks.clear()
+                    }
+                    super.endPage(page)
+                }
+            }
+
+            data class ResCard(
+                var lloc: String = "",
+                var localidad: String = "",
+                var centroCodigo: String = "",
+                var centroNombre: String = "",
+                var especialidadCodigo: String = "",
+                var especialidadNombre: String = "",
+                var horasRaw: String = "",
+                var tipoPlaza: String = "",
+                var adjudicat: Boolean = false
+            )
+
+            fun commitCard(card: ResCard, pageNum: Int) {
+                if (!card.adjudicat) return
+                if (card.centroCodigo.isBlank() || card.lloc.isBlank()) return
+                totalAdjudicadas++
+                val eq = enabledMap[card.especialidadCodigo] ?: return
+                val effDate = detectedAdjDate.ifBlank {
+                    detectedDocDate.ifBlank {
+                        fallbackDate.ifBlank { MadridTime.todayIso() }
+                    }
+                }
+                val parsedHoras = parseHoras(card.horasRaw)
+                val horasInferida = parsedHoras == null
+                val horasValor = parsedHoras ?: 23.0
+                val normTipo = normalizeTipo(card.tipoPlaza)
+                val isSust = isSustitucionConfirmada(normTipo)
+                val prov = inferProvinciaFromCentroCode(card.centroCodigo)
+
+                val baseKey = listOf(
+                    "ADJ",
+                    effDate,
+                    eq.grupo,
+                    card.especialidadCodigo,
+                    card.centroCodigo,
+                    card.lloc,
+                    if (horasInferida) "FULL23" else String.format(Locale.ROOT, "%.2f", horasValor),
+                    normTipo
+                ).joinToString("|")
+                val occ = (dupCounter[baseKey] ?: 0) + 1
+                dupCounter[baseKey] = occ
+                val dedupKey = if (occ == 1) baseKey else "$baseKey#$occ"
+
+                extractedPlazas.add(
+                    ExtractedPlaza(
+                        especialidadGrupo = eq.grupo,
+                        especialidadCodigo = card.especialidadCodigo,
+                        especialidadNombre = card.especialidadNombre.ifBlank { eq.nombreOficial },
+                        cuerpo = eq.cuerpoEsperado,
+                        provincia = prov,
+                        localidad = card.localidad.replace(DNI_NIE_REGEX, "[redacted]").trim(),
+                        pedania = "",
+                        centroCodigo = card.centroCodigo,
+                        centroNombre = card.centroNombre.replace(DNI_NIE_REGEX, "[redacted]").trim(),
+                        lloc = card.lloc,
+                        horasRaw = card.horasRaw,
+                        horas = horasValor,
+                        horasInferidaCompleta = horasInferida,
+                        reqLing = "",
+                        itinerante = false,
+                        itineranteCentros = emptyList(),
+                        observaciones = "Adjudicada en resolución oficial GVA (datos anonimizados).",
+                        tipoPlaza = normTipo,
+                        esSustitucionConfirmada = isSust,
+                        pdfPage = pageNum,
+                        pdfRowNumber = totalAdjudicadas,
+                        fechaAdjudicacion = effDate,
+                        dedupKey = dedupKey,
+                        situacionPlaza = "ADJUDICADA"
+                    )
+                )
+            }
+
+            for (pageNum in 1..pageCount) {
+                plainPageStripper.startPage = pageNum
+                plainPageStripper.endPage = pageNum
+                val rawPageText = runCatching { plainPageStripper.getText(doc) }.getOrDefault("")
+                totalCharsExtracted += rawPageText.trim().length
+
+                if (detectedAdjDate.isEmpty()) {
+                    ADJ_DATE_REGEX.find(rawPageText)?.let { m ->
+                        MadridTime.parseSpanishDateToIso(m.groupValues[1])?.let { detectedAdjDate = it }
+                    }
+                }
+
+                // Skip expensive layout sort on pages lacking any of the 4 target specialty codes
+                if (pageNum > 1 && allowed.none { rawPageText.contains(it) }) {
+                    val adjMatches = Regex("""\bAdjudicats?\b""").findAll(rawPageText).count()
+                    totalAdjudicadas += adjMatches
+                    continue
+                }
+
+                lineStripper.startPage = pageNum
+                lineStripper.endPage = pageNum
+                try {
+                    lineStripper.getText(doc)
+                } catch (e: Exception) {
+                    warnings.add("Error leyendo página $pageNum de resolución: ${e.message}")
+                    continue
+                }
+
+                val mergedLines = mergeByY(lineStripper.pageLines)
+                var card = ResCard()
+
+                for (line in mergedLines) {
+                    val fullLine = line.chunks.joinToString(" ") { it.text }.replace(Regex("""\s+"""), " ").trim()
+                    if (fullLine.isEmpty()) continue
+                    if (detectedAdjDate.isEmpty()) {
+                        ADJ_DATE_REGEX.find(fullLine)?.let { m ->
+                            MadridTime.parseSpanishDateToIso(m.groupValues[1])?.let { detectedAdjDate = it }
+                        }
+                    }
+                    if (detectedDocDate.isEmpty() && DOC_DATE_ONLY_REGEX.matches(fullLine)) {
+                        MadridTime.parseSpanishDateToIso(fullLine)?.let { detectedDocDate = it }
+                    }
+
+                    val nonNameText = line.chunks
+                        .filter { ch ->
+                            ch.xRatio >= 0.115f || RES_NON_PII_HINT_REGEX.containsMatchIn(ch.text)
+                        }
+                        .joinToString(" ") { it.text }
+                        .replace(Regex("""\s+"""), " ")
+                        .trim()
+
+                    val lowLine = fullLine.lowercase(Locale.ROOT)
+                    if (lowLine.contains("no adjudicat") ||
+                        lowLine.contains("desactivat") ||
+                        lowLine.contains("ha participat") ||
+                        lowLine.contains("no ha participat")
+                    ) {
+                        commitCard(card, pageNum)
+                        card = ResCard()
+                        continue
+                    }
+
+                    if (lowLine.contains("petici")) {
+                        commitCard(card, pageNum)
+                        card = ResCard()
+                        continue
+                    }
+
+                    val cm = RES_CENTRO_REGEX.find(nonNameText) ?: RES_CENTRO_REGEX.find(fullLine)
+                    if (cm != null) {
+                        if (card.centroCodigo.isNotEmpty() && card.adjudicat) {
+                            commitCard(card, pageNum)
+                            card = ResCard()
+                        }
+                        card.lloc = cm.groupValues[1].trim()
+                        card.localidad = cm.groupValues[2].trim()
+                        card.centroCodigo = cm.groupValues[3].trim()
+                        card.centroNombre = cm.groupValues[4].trim()
+                    }
+
+                    var specMatched = false
+                    for (chunk in line.chunks) {
+                        val sm = RES_SPEC_REGEX.matchEntire(chunk.text.trim())
+                        if (sm != null) {
+                            card.especialidadCodigo = sm.groupValues[1].trim()
+                            card.especialidadNombre = sm.groupValues[2].replace(DNI_NIE_REGEX, "[redacted]").trim()
+                            specMatched = true
+                            break
+                        }
+                    }
+                    if (!specMatched) {
+                        val sm2 = RES_INLINE_SPEC_REGEX.find(nonNameText)
+                        if (sm2 != null) {
+                            card.especialidadCodigo = sm2.groupValues[1].trim()
+                            card.especialidadNombre = sm2.groupValues[2].replace(DNI_NIE_REGEX, "[redacted]").trim()
+                        }
+                    }
+
+                    HORAS_RES_RE_REGEX.find(fullLine)?.let { hm ->
+                        card.horasRaw = hm.value.trim()
+                    }
+
+                    val upLine = fullLine.uppercase(Locale.ROOT)
+                    if (upLine.contains("VACANT") || upLine.contains("DETERMINAD") || upLine.contains("INDETERMINAD")) {
+                        val tipoChunk = line.chunks.firstOrNull { ch ->
+                            val cu = ch.text.uppercase(Locale.ROOT)
+                            cu.contains("VACANT") || cu.contains("DETERMINAD") || cu.contains("INDETERMINAD")
+                        }
+                        if (tipoChunk != null) {
+                            card.tipoPlaza = tipoChunk.text.trim()
+                        }
+                    }
+
+                    val hasAdjStatus = line.chunks.any { RES_ADJUDICAT_EXACT_REGEX.matches(it.text.trim()) }
+                    if (hasAdjStatus) {
+                        card.adjudicat = true
+                        commitCard(card, pageNum)
+                        card = ResCard()
+                    }
+                }
+                commitCard(card, pageNum)
+            }
+
+            if (totalCharsExtracted < 50) {
+                return PdfExtractionResult.Failure(
+                    "El PDF de resolución no contiene texto extraíble.",
+                    isImageOnlyOrNoText = true
+                )
+            }
+
+            val finalAdjDate = detectedAdjDate.ifBlank {
+                detectedDocDate.ifBlank { fallbackDate.ifBlank { MadridTime.todayIso() } }
+            }
+            val finalDocDate = detectedDocDate.ifBlank { finalAdjDate }
+            val title = "Resolución Maestros ${MadridTime.formatDisplayDate(finalAdjDate)}"
+
+            return PdfExtractionResult.Success(
+                fechaAdjudicacion = finalAdjDate,
+                fechaDocumento = finalDocDate,
+                titulo = title,
+                pageCount = pageCount,
+                totalRowsDetected = totalAdjudicadas,
+                nonTargetSpecialtyCodesSeen = emptySet(),
+                targetPlazas = extractedPlazas,
+                warnings = warnings,
+                sha256 = precomputedSha256 ?: ""
+            )
+        }
+    }
+
+
     /**
      * Scans [sourceFile] and writes ONLY the pages containing at least one of the 4 allowed
      * Maestros specialties (120, 121, 128, 153) to [targetFile].
@@ -908,6 +1293,13 @@ class GvaPdfExtractor(private val context: Context? = null) {
             RegexOption.IGNORE_CASE
         )
         private val TRIM_ROW_CONTINUATION_REGEX = Regex("""^\d{1,5}\s+.*\b\d{6}\b""")
+        private val RES_CENTRO_REGEX = Regex("""(?<!\d)(\d{6})(?!\d)\s+(.+?)\((\d{8})\)\s*(.+)$""")
+        private val RES_SPEC_REGEX = Regex("""^(120|121|128|153)\s*[/\-]\s*(.+)$""")
+        private val RES_INLINE_SPEC_REGEX = Regex("""\b(120|121|128|153)\s*[/\-]\s*([^\n\r]+)$""")
+        private val HORAS_RES_RE_REGEX = Regex("""\b(\d+(?:[.,]\d+)?)\s*hor(?:as|es)\b""", RegexOption.IGNORE_CASE)
+        private val RES_ADJUDICAT_EXACT_REGEX = Regex("""^adjudicats?$""", RegexOption.IGNORE_CASE)
+        private val RES_NON_PII_HINT_REGEX = Regex("""\d{6}|\d{8}|hor[ae]s|VACANT|SUSTITU|SUBSTITU""", RegexOption.IGNORE_CASE)
+        private val DNI_NIE_REGEX = Regex("""\b[XYZxyz]?\d{7,8}[A-Za-z]\b|\b[A-Za-z]\d{7}[A-Za-z0-9]\b""")
 
         @Volatile
         private var pdfBoxInitialized = false

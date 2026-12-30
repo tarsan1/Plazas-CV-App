@@ -34,8 +34,8 @@ import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
 import com.example.data.update.AppUpdater
 import com.example.data.update.UpdateUiState
-import com.example.ui.theme.BadgeError
-import com.example.ui.theme.BadgeVacante
+import com.example.ui.theme.errorAccentColor
+import com.example.ui.theme.vacanteColor
 
 @Composable
 fun UpdateDialog(
@@ -162,7 +162,7 @@ fun UpdateDialog(
                     Icon(
                         Icons.Outlined.CheckCircle,
                         contentDescription = null,
-                        tint = BadgeVacante
+                        tint = vacanteColor()
                     )
                 },
                 title = { Text("Actualización lista") },
@@ -180,13 +180,13 @@ fun UpdateDialog(
                                 Icon(
                                     Icons.Outlined.Security,
                                     contentDescription = null,
-                                    tint = BadgeVacante,
+                                    tint = vacanteColor(),
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
                                     text = "Integridad SHA-256 verificada.",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = BadgeVacante
+                                    color = vacanteColor()
                                 )
                             }
                         }
@@ -254,7 +254,7 @@ fun UpdateDialog(
                         Text(
                             text = state.message,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = BadgeError
+                            color = errorAccentColor()
                         )
                     },
                     confirmButton = {

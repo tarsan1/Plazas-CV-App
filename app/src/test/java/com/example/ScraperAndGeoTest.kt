@@ -83,6 +83,42 @@ class ScraperAndGeoTest {
     }
 
     @Test
+    fun findsResolucionMaestrosLinkAndRejectsSecundaria() {
+        val resolucionHtml = """
+            <html><body>
+              <p>Resolución de adjudicación: 15/12/2026</p>
+              <a href="/documents/162909733/418086107/261215_lis_mae_R6P00P0.pdf">
+                Listado de adjudicación Maestros - Lista única
+              </a>
+              <a href="/documents/162909733/418086107/261215_lis_sec_especialitat.pdf">
+                Listado de adjudicación Secundaria y otros cuerpos - Especialidad y número de orden
+              </a>
+            </body></html>
+        """.trimIndent()
+
+        val result = GvaScraper().parseResolucionPageHtml(resolucionHtml)
+        assertTrue("Expected Found, got $result", result is ScrapeDiscoveryResult.Found)
+        val found = (result as ScrapeDiscoveryResult.Found).link
+        assertEquals(
+            "https://ceice.gva.es/documents/162909733/418086107/261215_lis_mae_R6P00P0.pdf",
+            found.url
+        )
+        assertEquals("2026-12-15", found.contextDateIso)
+
+        val secundariaOnlyHtml = """
+            <html><body>
+              <a href="/documents/1/2/261215_lis_sec.pdf">Listado de adjudicación Secundaria y otros cuerpos</a>
+            </body></html>
+        """.trimIndent()
+        assertTrue(GvaScraper().parseResolucionPageHtml(secundariaOnlyHtml) is ScrapeDiscoveryResult.NotFound)
+
+        assertEquals(
+            "https://ceice.gva.es/documents/162909733/169479639/200225_pue_prov.pdf/abc",
+            GvaScraper.normalizeHttpsGvaUrl("http://www.ceice.gva.es/documents/162909733/169479639/200225_pue_prov.pdf/abc")
+        )
+    }
+
+    @Test
     fun parsesGvaCentrosCsvCorrectly() {
         val csv = """
             codigo;nombre;localidad;provincia;direccion;cp;latitud;longitud

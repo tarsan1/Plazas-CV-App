@@ -32,6 +32,7 @@ class PreferencesRepository(private val context: Context) {
         val WIFI_ONLY = booleanPreferencesKey("wifi_only")
         val NOTIFIED_SPECIALTIES = stringSetPreferencesKey("notified_specialties")
         val SILENT_MODE = booleanPreferencesKey("silent_mode")
+        val NOTIFY_ON_NEW_DOCUMENT = booleanPreferencesKey("notify_on_new_document")
         val NOTIFY_ON_ERRORS = booleanPreferencesKey("notify_on_errors")
         val NOTIFY_ON_UPDATED_VERSION = booleanPreferencesKey("notify_on_updated_version")
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -78,6 +79,7 @@ class PreferencesRepository(private val context: Context) {
             wifiOnly = prefs[Keys.WIFI_ONLY] ?: false,
             notifiedSpecialties = notified,
             silentMode = prefs[Keys.SILENT_MODE] ?: false,
+            notifyOnNewDocument = prefs[Keys.NOTIFY_ON_NEW_DOCUMENT] ?: true,
             notifyOnErrors = prefs[Keys.NOTIFY_ON_ERRORS] ?: false,
             notifyOnUpdatedVersion = prefs[Keys.NOTIFY_ON_UPDATED_VERSION] ?: true,
             themeMode = themeMode,
@@ -115,6 +117,7 @@ class PreferencesRepository(private val context: Context) {
             prefs[Keys.WIFI_ONLY] = next.wifiOnly
             prefs[Keys.NOTIFIED_SPECIALTIES] = next.notifiedSpecialties
             prefs[Keys.SILENT_MODE] = next.silentMode
+            prefs[Keys.NOTIFY_ON_NEW_DOCUMENT] = next.notifyOnNewDocument
             prefs[Keys.NOTIFY_ON_ERRORS] = next.notifyOnErrors
             prefs[Keys.NOTIFY_ON_UPDATED_VERSION] = next.notifyOnUpdatedVersion
             prefs[Keys.THEME_MODE] = next.themeMode.name

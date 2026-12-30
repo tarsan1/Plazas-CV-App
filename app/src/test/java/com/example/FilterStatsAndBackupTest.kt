@@ -109,7 +109,7 @@ class FilterStatsAndBackupTest {
 
     @Test
     fun restrictsAndPurgesNonAllowedSpecialties() = runBlocking {
-        val allowed = setOf("120", "121", "128", "153", "156")
+        val allowed = setOf("120", "121", "128", "153")
         val initial = com.example.data.db.SpecialtyDefaults.initialEquivalences().map { it.codigo }.toSet()
         assertEquals(allowed, initial)
         assertEquals(

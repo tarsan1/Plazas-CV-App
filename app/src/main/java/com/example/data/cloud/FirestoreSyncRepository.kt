@@ -3,7 +3,9 @@ package com.example.data.cloud
 import android.content.Context
 import com.example.R
 import com.example.data.db.AppDatabase
+import com.example.data.db.CentroEntity
 import com.example.data.db.ConvocatoriaEntity
+import com.example.data.db.PlazaConCentro
 import com.example.data.db.PlazaEntity
 import com.example.data.db.SpecialtyDefaults
 import com.example.data.model.ItineranteCentro
@@ -15,7 +17,9 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.FirebaseFirestoreSettings
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.memoryCacheSettings
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -80,6 +84,442 @@ class FirestoreSyncRepository(
         )
     }
 
+    /**
+     * Real-time in-memory stream of all convocatorias & plazas from Firestore.
+     * Caches chunk arrays strictly in RAM (by docId + chunkCount) to avoid re-reading
+     * unchanged chunks while keeping ZERO convocatoria/plaza records in Room or disk cache.
+     */
+    fun observeLiveHistory(userId: String): Flow<CloudHistoryData> = flow {
+        val uid = requireAuthenticatedUid(userId)
+        val path = "users/$uid/convocatorias"
+        data class ChunkCacheKey(
+            val chunkCount: Int,
+            val updatedAtSeconds: Long,
+            val updatedAtNanos: Int,
+            val matchingRowsExtracted: Int
+        )
+        val chunkCache = HashMap<String, Pair<ChunkCacheKey, List<ExtractedPlaza>>>()
+        val convCol = db.collection("users").document(uid).collection("convocatorias")
+
+        emitAll(
+            convCol.orderBy("fechaAdjudicacion", Query.Direction.DESCENDING)
+                .snapshots()
+                .map { snapshot ->
+                    val cloudDocs = snapshot.toObjects(
+                        ConvocatoriaCloudDoc::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                    val convEntities = mutableListOf<ConvocatoriaEntity>()
+                    val plazasWithCentro = mutableListOf<PlazaConCentro>()
+                    val centrosMap = LinkedHashMap<String, CentroEntity>()
+                    var nextPlazaId = 1L
+
+                    val liveDocIds = HashSet<String>()
+                    cloudDocs.forEachIndexed { idx, doc ->
+                        if (doc.sha256.isBlank()) return@forEachIndexed
+                        val docId = doc.id.ifBlank { docIdForSha(doc.sha256) }
+                        liveDocIds.add(docId)
+                        val convId = idx + 1L
+
+                        val cacheKey = ChunkCacheKey(
+                            chunkCount = doc.chunkCount,
+                            updatedAtSeconds = doc.updatedAt?.seconds ?: 0L,
+                            updatedAtNanos = doc.updatedAt?.nanoseconds ?: 0,
+                            matchingRowsExtracted = doc.matchingRowsExtracted
+                        )
+                        val cached = chunkCache[docId]
+                        val extractedPlazas: List<ExtractedPlaza> = if (cached != null && cached.first == cacheKey) {
+                            cached.second
+                        } else if (doc.chunkCount <= 0) {
+                            emptyList()
+                        } else {
+                            val chunksSnap = convCol.document(docId).collection("chunks")
+                                .orderBy("chunkIndex", Query.Direction.ASCENDING)
+                                .get()
+                                .await()
+                            val loaded = mutableListOf<ExtractedPlaza>()
+                            for (chunkDoc in chunksSnap.documents) {
+                                val rawList = chunkDoc.get("plazas") as? List<*> ?: continue
+                                for (entry in rawList) {
+                                    val map = entry as? Map<*, *> ?: continue
+                                    val parsed = mapToExtractedPlaza(map, doc.fechaAdjudicacion) ?: continue
+                                    if (parsed.especialidadCodigo in SpecialtyDefaults.ALLOWED_CODES) {
+                                        loaded.add(parsed)
+                                    }
+                                }
+                            }
+                            chunkCache[docId] = cacheKey to loaded
+                            loaded
+                        }
+
+                        val inferredTipoDoc = doc.tipoDocumento?.takeIf { it.isNotBlank() }
+                            ?: if (doc.pdfUrl.orEmpty().contains("lis_mae", ignoreCase = true) ||
+                                doc.nombreArchivo.orEmpty().contains("lis_mae", ignoreCase = true) ||
+                                doc.titulo.contains("Resolución", ignoreCase = true)
+                            ) {
+                                "ADJUDICACION_MAESTROS"
+                            } else {
+                                "PUESTOS_PROVISIONALES"
+                            }
+                        val inferredCaracter = doc.caracter?.takeIf { it.isNotBlank() }
+                            ?: if (inferredTipoDoc == "ADJUDICACION_MAESTROS" || inferredTipoDoc == "ANEXO_ADJUDICACION") {
+                                "DEFINITIVO"
+                            } else {
+                                "PROVISIONAL"
+                            }
+
+                        val createdMillis = doc.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+                        val updatedMillis = doc.updatedAt?.toDate()?.time ?: createdMillis
+                        convEntities.add(
+                            ConvocatoriaEntity(
+                                id = convId,
+                                fechaAdjudicacion = doc.fechaAdjudicacion,
+                                fechaDocumento = doc.fechaDocumento.ifBlank { doc.fechaAdjudicacion },
+                                titulo = doc.titulo.ifBlank { "Adjudicación continua ${doc.fechaAdjudicacion}" },
+                                pdfUrl = doc.pdfUrl.orEmpty(),
+                                pdfSha256 = doc.sha256,
+                                pdfLocalPath = "",
+                                pdfFileSize = 0L,
+                                pdfPageCount = doc.pageCount,
+                                versionNumber = doc.versionNumber.coerceAtLeast(1),
+                                isActiveVersion = doc.activeVersion,
+                                source = doc.source.ifBlank { "FIRESTORE_SYNC" },
+                                detectedAtMillis = createdMillis,
+                                processedAtMillis = updatedMillis,
+                                estado = "PROCESADO",
+                                totalRowsInPdf = doc.totalRowsInPdf,
+                                matchingRowsExtracted = extractedPlazas.size,
+                                etag = doc.etag,
+                                lastModifiedHeader = doc.lastModifiedHeader,
+                                tipoDocumento = inferredTipoDoc,
+                                caracter = inferredCaracter
+                            )
+                        )
+
+                        for (p in extractedPlazas) {
+                            val centroCode = p.centroCodigo.ifBlank { p.centroNombre }
+                            val centro = if (centroCode.isNotBlank()) {
+                                centrosMap.getOrPut(centroCode) {
+                                    CentroEntity(
+                                        codigo = centroCode,
+                                        nombre = p.centroNombre.ifBlank { centroCode },
+                                        localidad = p.localidad,
+                                        pedania = p.pedania,
+                                        provincia = p.provincia
+                                    )
+                                }
+                            } else {
+                                null
+                            }
+                            val effectiveSituacion = if (
+                                p.situacionPlaza.equals("ADJUDICADA", ignoreCase = true) ||
+                                inferredTipoDoc == "ADJUDICACION_MAESTROS" ||
+                                inferredTipoDoc == "ANEXO_ADJUDICACION"
+                            ) {
+                                "ADJUDICADA"
+                            } else {
+                                "OFERTADA"
+                            }
+                            val entity = PlazaEntity(
+                                id = nextPlazaId++,
+                                convocatoriaId = convId,
+                                dedupKey = p.dedupKey,
+                                especialidadGrupo = p.especialidadGrupo,
+                                especialidadCodigo = p.especialidadCodigo,
+                                especialidadNombre = p.especialidadNombre,
+                                cuerpo = p.cuerpo,
+                                provincia = p.provincia,
+                                localidad = p.localidad,
+                                pedania = p.pedania,
+                                centroCodigo = p.centroCodigo,
+                                centroNombre = p.centroNombre,
+                                lloc = p.lloc,
+                                horasRaw = p.horasRaw,
+                                horas = p.horas,
+                                horasInferidaCompleta = p.horasInferidaCompleta,
+                                reqLing = p.reqLing,
+                                itinerante = p.itinerante,
+                                itineranteDetalleJson = p.itineranteJson(),
+                                observaciones = p.observaciones,
+                                tipoPlaza = p.tipoPlaza,
+                                esSustitucionConfirmada = p.esSustitucionConfirmada,
+                                pdfPage = p.pdfPage,
+                                pdfRowNumber = p.pdfRowNumber,
+                                fechaAdjudicacion = p.fechaAdjudicacion,
+                                isVisible = doc.activeVersion,
+                                situacionPlaza = effectiveSituacion
+                            )
+                            plazasWithCentro.add(PlazaConCentro(plaza = entity, centro = centro))
+                        }
+                    }
+
+                    // Drop deleted docs from RAM cache
+                    chunkCache.keys.retainAll(liveDocIds)
+
+                    CloudHistoryData(
+                        convocatorias = convEntities,
+                        plazas = plazasWithCentro,
+                        centros = centrosMap.values.toList(),
+                        rawDocs = cloudDocs
+                    )
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    suspend fun uploadExtractedConvocatoria(
+        userId: String,
+        sha256: String,
+        fechaAdjudicacion: String,
+        fechaDocumento: String,
+        titulo: String,
+        pdfUrl: String,
+        pageCount: Int,
+        totalRowsInPdf: Int,
+        source: String,
+        plazas: List<ExtractedPlaza>,
+        etag: String? = null,
+        lastModifiedHeader: String? = null,
+        tipoDocumento: String = "PUESTOS_PROVISIONALES",
+        caracter: String = "PROVISIONAL"
+    ): Result<CloudUploadResult> = withContext(Dispatchers.IO) {
+        var currentPath = "users/$userId/convocatorias"
+        var currentOp = OperationType.GET
+        try {
+            val uid = requireAuthenticatedUid(userId)
+            if (sha256.length < 16) {
+                return@withContext Result.failure(IllegalArgumentException("SHA-256 inválido para subir a Firestore."))
+            }
+            val strictPlazas = plazas.filter { it.especialidadCodigo in SpecialtyDefaults.ALLOWED_CODES }
+            val convCol = db.collection("users").document(uid).collection("convocatorias")
+            val docId = docIdForSha(sha256)
+            val convDocRef = convCol.document(docId)
+            currentPath = convDocRef.path
+
+            val existing = convDocRef.get().await()
+            if (existing.exists()) {
+                return@withContext Result.success(
+                    CloudUploadResult(
+                        uploadedDocs = 0,
+                        uploadedPlazas = 0,
+                        skippedExisting = 1,
+                        message = "Esta convocatoria ya estaba en Firestore (${strictPlazas.size} plazas)."
+                    )
+                )
+            }
+
+            currentOp = OperationType.CREATE
+            val convModel = ConvocatoriaCloudDoc(
+                userId = uid,
+                sha256 = sha256,
+                fechaAdjudicacion = fechaAdjudicacion,
+                fechaDocumento = fechaDocumento,
+                titulo = titulo,
+                pdfUrl = pdfUrl,
+                pageCount = pageCount,
+                versionNumber = 1,
+                activeVersion = true,
+                source = source,
+                totalRowsInPdf = totalRowsInPdf,
+                matchingRowsExtracted = strictPlazas.size,
+                chunkCount = 0,
+                etag = etag,
+                lastModifiedHeader = lastModifiedHeader,
+                tipoDocumento = tipoDocumento,
+                caracter = caracter
+            )
+            convDocRef.set(convModel.toCreateMap()).await()
+
+            val chunks = strictPlazas.chunked(MAX_PLAZAS_PER_CHUNK)
+            chunks.forEachIndexed { idx, chunkPlazas ->
+                val chunkRef = convDocRef.collection("chunks").document("chunk_$idx")
+                currentPath = chunkRef.path
+                currentOp = OperationType.CREATE
+                val chunkDoc = ConvocatoriaChunkDoc(
+                    userId = uid,
+                    convSha256 = sha256,
+                    chunkIndex = idx,
+                    plazas = chunkPlazas.map { extractedPlazaToCloudMap(it) }
+                )
+                chunkRef.set(chunkDoc.toCreateMap()).await()
+            }
+
+            if (chunks.isNotEmpty()) {
+                currentPath = convDocRef.path
+                currentOp = OperationType.UPDATE
+                convDocRef.update(
+                    mapOf(
+                        "chunkCount" to chunks.size,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+
+            Result.success(
+                CloudUploadResult(
+                    uploadedDocs = 1,
+                    uploadedPlazas = strictPlazas.size,
+                    skippedExisting = 0,
+                    message = "Guardadas ${strictPlazas.size} plazas (120, 121, 128, 153) directamente en Firestore."
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, currentOp, currentPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun uploadHistoricalConvocatoria(
+        userId: String,
+        sha256: String,
+        fechaAdjudicacion: String,
+        fechaDocumento: String,
+        fechaPublicacion: String,
+        titulo: String,
+        pdfUrl: String,
+        nombreArchivo: String,
+        pageCount: Int,
+        source: String,
+        tipoProcedimiento: String,
+        tipoDocumento: String,
+        caracter: String,
+        cuerpoDocente: String,
+        esDificilCobertura: Boolean,
+        aiAnalyzed: Boolean,
+        aiSummary: String,
+        notaValidacion: String,
+        totalRowsInPdf: Int,
+        rowMaps: List<Map<String, Any>>,
+        etag: String? = null,
+        lastModifiedHeader: String? = null
+    ): Result<CloudUploadResult> = withContext(Dispatchers.IO) {
+        var currentPath = "users/$userId/convocatorias"
+        var currentOp = OperationType.GET
+        try {
+            val uid = requireAuthenticatedUid(userId)
+            if (sha256.length < 16) {
+                return@withContext Result.failure(IllegalArgumentException("SHA-256 inválido para guardar en Firestore."))
+            }
+            val convCol = db.collection("users").document(uid).collection("convocatorias")
+            val docId = docIdForSha(sha256)
+            val convDocRef = convCol.document(docId)
+            currentPath = convDocRef.path
+
+            val existing = convDocRef.get().await()
+            if (existing.exists()) {
+                return@withContext Result.success(
+                    CloudUploadResult(
+                        uploadedDocs = 0,
+                        uploadedPlazas = 0,
+                        skippedExisting = 1,
+                        message = "Duplicado detectado por SHA-256 (ya guardado como $docId)."
+                    )
+                )
+            }
+
+            // Preserve all distinct versions for the same date & document type (do not overwrite/mix provisional vs definitive).
+            currentOp = OperationType.LIST
+            val sameDateSnap = convCol.whereEqualTo("fechaAdjudicacion", fechaAdjudicacion).get().await()
+            var maxVer = 0
+            for (snap in sameDateSnap.documents) {
+                val otherType = snap.getString("tipoDocumento").orEmpty()
+                val otherCaracter = snap.getString("caracter").orEmpty()
+                if (otherType == tipoDocumento && otherCaracter == caracter) {
+                    val v = (snap.getLong("versionNumber") ?: 1L).toInt()
+                    if (v > maxVer) maxVer = v
+                }
+            }
+            val versionNumber = (maxVer + 1).coerceIn(1, 1000)
+
+            currentOp = OperationType.CREATE
+            val convModel = ConvocatoriaCloudDoc(
+                userId = uid,
+                sha256 = sha256,
+                fechaAdjudicacion = fechaAdjudicacion.ifBlank { "2020-01-01" },
+                fechaDocumento = fechaDocumento.ifBlank { fechaAdjudicacion },
+                titulo = titulo.take(300).ifBlank { "$tipoDocumento $fechaAdjudicacion" },
+                pdfUrl = pdfUrl,
+                pageCount = pageCount,
+                versionNumber = versionNumber,
+                activeVersion = true,
+                source = source,
+                totalRowsInPdf = totalRowsInPdf,
+                matchingRowsExtracted = rowMaps.size,
+                chunkCount = 0,
+                etag = etag,
+                lastModifiedHeader = lastModifiedHeader,
+                nombreArchivo = nombreArchivo,
+                tipoProcedimiento = tipoProcedimiento,
+                tipoDocumento = tipoDocumento,
+                caracter = caracter,
+                cuerpoDocente = cuerpoDocente,
+                fechaPublicacion = fechaPublicacion,
+                esDificilCobertura = esDificilCobertura,
+                aiAnalyzed = aiAnalyzed,
+                aiSummary = aiSummary,
+                notaValidacion = notaValidacion
+            )
+            convDocRef.set(convModel.toCreateMap()).await()
+
+            // Use 100 rows per chunk so rich historical maps remain well below Firestore's 1 MB doc limit.
+            val chunks = rowMaps.chunked(HISTORICAL_MAX_PLAZAS_PER_CHUNK)
+            chunks.forEachIndexed { idx, chunkRows ->
+                val enrichedRows = chunkRows.map { row ->
+                    row.toMutableMap().apply {
+                        put("versionDocumento", versionNumber)
+                    }
+                }
+                val chunkRef = convDocRef.collection("chunks").document("chunk_$idx")
+                currentPath = chunkRef.path
+                currentOp = OperationType.CREATE
+                val chunkDoc = ConvocatoriaChunkDoc(
+                    userId = uid,
+                    convSha256 = sha256,
+                    chunkIndex = idx,
+                    plazas = enrichedRows
+                )
+                chunkRef.set(chunkDoc.toCreateMap()).await()
+            }
+
+            if (chunks.isNotEmpty()) {
+                currentPath = convDocRef.path
+                currentOp = OperationType.UPDATE
+                convDocRef.update(
+                    mapOf(
+                        "chunkCount" to chunks.size,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+
+            Result.success(
+                CloudUploadResult(
+                    uploadedDocs = 1,
+                    uploadedPlazas = rowMaps.size,
+                    skippedExisting = 0,
+                    message = "Guardado $nombreArchivo ($tipoDocumento · v$versionNumber): ${rowMaps.size} filas."
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, currentOp, currentPath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun uploadLocalConvocatorias(userId: String): Result<CloudUploadResult> =
         withContext(Dispatchers.IO) {
             var currentPath = "users/$userId/convocatorias"
@@ -128,7 +568,9 @@ class FirestoreSyncRepository(
                         matchingRowsExtracted = filteredPlazas.size,
                         chunkCount = 0,
                         etag = conv.etag,
-                        lastModifiedHeader = conv.lastModifiedHeader
+                        lastModifiedHeader = conv.lastModifiedHeader,
+                        tipoDocumento = conv.tipoDocumento,
+                        caracter = conv.caracter
                     )
                     convDocRef.set(convModel.toCreateMap()).await()
 
@@ -273,7 +715,35 @@ class FirestoreSyncRepository(
         "esSustitucionConfirmada" to p.esSustitucionConfirmada,
         "pdfPage" to p.pdfPage,
         "pdfRowNumber" to p.pdfRowNumber,
-        "fechaAdjudicacion" to p.fechaAdjudicacion
+        "fechaAdjudicacion" to p.fechaAdjudicacion,
+        "situacionPlaza" to p.situacionPlaza
+    )
+
+    private fun extractedPlazaToCloudMap(p: ExtractedPlaza): Map<String, Any> = mapOf(
+        "dedupKey" to p.dedupKey,
+        "especialidadGrupo" to p.especialidadGrupo,
+        "especialidadCodigo" to p.especialidadCodigo,
+        "especialidadNombre" to p.especialidadNombre,
+        "cuerpo" to p.cuerpo,
+        "provincia" to p.provincia,
+        "localidad" to p.localidad,
+        "pedania" to p.pedania,
+        "centroCodigo" to p.centroCodigo,
+        "centroNombre" to p.centroNombre,
+        "lloc" to p.lloc,
+        "horasRaw" to p.horasRaw,
+        "horas" to p.horas,
+        "horasInferidaCompleta" to p.horasInferidaCompleta,
+        "reqLing" to p.reqLing,
+        "itinerante" to p.itinerante,
+        "itineranteDetalleJson" to p.itineranteJson(),
+        "observaciones" to p.observaciones,
+        "tipoPlaza" to p.tipoPlaza,
+        "esSustitucionConfirmada" to p.esSustitucionConfirmada,
+        "pdfPage" to p.pdfPage,
+        "pdfRowNumber" to p.pdfRowNumber,
+        "fechaAdjudicacion" to p.fechaAdjudicacion,
+        "situacionPlaza" to p.situacionPlaza
     )
 
     private fun mapToExtractedPlaza(map: Map<*, *>, fallbackDate: String): ExtractedPlaza? {
@@ -282,6 +752,13 @@ class FirestoreSyncRepository(
         val dedup = (map["dedupKey"] as? String).orEmpty()
         val itineranteJson = (map["itineranteDetalleJson"] as? String).orEmpty().ifBlank { "[]" }
         val itineranteList = parseItineranteJson(itineranteJson)
+        val fueAdjudicada = (map["fueAdjudicada"] as? Boolean) ?: false
+        val rawSituacion = (map["situacionPlaza"] as? String).orEmpty().trim().uppercase()
+        val resolvedSituacion = when {
+            rawSituacion == "ADJUDICADA" || fueAdjudicada -> "ADJUDICADA"
+            rawSituacion.isNotBlank() -> rawSituacion
+            else -> "OFERTADA"
+        }
         return ExtractedPlaza(
             especialidadGrupo = (map["especialidadGrupo"] as? String).orEmpty(),
             especialidadCodigo = code,
@@ -305,7 +782,8 @@ class FirestoreSyncRepository(
             pdfPage = (map["pdfPage"] as? Number)?.toInt() ?: 0,
             pdfRowNumber = (map["pdfRowNumber"] as? Number)?.toInt() ?: 0,
             fechaAdjudicacion = (map["fechaAdjudicacion"] as? String).orEmpty().ifBlank { fallbackDate },
-            dedupKey = dedup
+            dedupKey = dedup,
+            situacionPlaza = resolvedSituacion
         )
     }
 
@@ -334,6 +812,20 @@ class FirestoreSyncRepository(
 
     companion object {
         const val MAX_PLAZAS_PER_CHUNK = 150
+        const val HISTORICAL_MAX_PLAZAS_PER_CHUNK = 100
+
+        fun createMemoryOnlyFirestore(context: Context): FirebaseFirestore {
+            val databaseId = context.applicationContext.getString(R.string.firestore_database_id)
+            val instance = FirebaseFirestore.getInstance(databaseId)
+            try {
+                instance.firestoreSettings = FirebaseFirestoreSettings.Builder()
+                    .setLocalCacheSettings(memoryCacheSettings {})
+                    .build()
+            } catch (_: IllegalStateException) {
+                // Already started with settings in this process; reuse safely.
+            }
+            return instance
+        }
 
         fun docIdForSha(sha256: String): String {
             val clean = sha256.lowercase().replace(Regex("[^a-z0-9_-]"), "")

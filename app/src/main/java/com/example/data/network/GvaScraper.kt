@@ -100,8 +100,23 @@ class GvaScraper(
 ) {
 
     fun discoverOfficialPdfLink(): ScrapeDiscoveryResult {
+        return fetchAndParseHtml(OFFICIAL_PAGE_URL) { html, baseUri, status ->
+            parseOfficialPageHtml(html, baseUri = baseUri, httpStatus = status)
+        }
+    }
+
+    fun discoverResolucionMaestrosLink(): ScrapeDiscoveryResult {
+        return fetchAndParseHtml(RESOLUCION_PAGE_URL) { html, baseUri, status ->
+            parseResolucionPageHtml(html, baseUri = baseUri, httpStatus = status)
+        }
+    }
+
+    private inline fun fetchAndParseHtml(
+        url: String,
+        parser: (html: String, baseUri: String, status: Int) -> ScrapeDiscoveryResult
+    ): ScrapeDiscoveryResult {
         val request = Request.Builder()
-            .url(OFFICIAL_PAGE_URL)
+            .url(url)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "text/html,application/xhtml+xml")
             .header("Accept-Language", "es-ES,es;q=0.9,ca;q=0.8")
@@ -123,7 +138,7 @@ class GvaScraper(
                         httpStatus = status
                     )
                 }
-                parseOfficialPageHtml(html, baseUri = resp.request.url.toString(), httpStatus = status)
+                parser(html, resp.request.url.toString(), status)
             }
         } catch (e: java.io.IOException) {
             ScrapeDiscoveryResult.Error(
@@ -469,12 +484,85 @@ class GvaScraper(
         }
     }
 
+    /**
+     * Analiza el HTML real de https://ceice.gva.es/es/web/rrhh-educacion/resolucion.
+     * Localiza exclusivamente el enlace "Listado de adjudicación Maestros - Lista única" (*_lis_mae*.pdf)
+     * y rechaza explícitamente Secundaria (lis_sec), difícil cobertura y puestos definitivos.
+     */
+    fun parseResolucionPageHtml(
+        html: String,
+        baseUri: String = RESOLUCION_PAGE_URL,
+        httpStatus: Int = 200
+    ): ScrapeDiscoveryResult {
+        val doc = Jsoup.parse(html, baseUri)
+        val links = doc.select("a[href]")
+
+        data class ScoredCandidate(val link: DiscoveredPdfLink, val score: Int)
+        val candidates = mutableListOf<ScoredCandidate>()
+
+        for (a in links) {
+            val absUrl = a.absUrl("href").trim().ifBlank { resolveUrl(baseUri, a.attr("href")) }
+            if (absUrl.isBlank()) continue
+            if (!absUrl.startsWith("https://", ignoreCase = true)) continue
+
+            val textNormalized = normalize(a.text())
+            val urlLower = absUrl.lowercase(Locale.ROOT)
+
+            if (RESOLUCION_FORBIDDEN_TEXT_TERMS.any { textNormalized.contains(it) }) continue
+            if (RESOLUCION_FORBIDDEN_URL_TERMS.any { urlLower.contains(it) }) continue
+
+            val looksLikePdf = urlLower.contains(".pdf") || urlLower.contains("/documents/")
+            if (!looksLikePdf) continue
+
+            var score = 0
+            if (textNormalized.contains("listado de adjudicacion maestros") ||
+                textNormalized.contains("llistat d'adjudicacio mestres") ||
+                textNormalized.contains("llistat d adjudicacio mestres")
+            ) {
+                score += 120
+            } else if (textNormalized.contains("adjudicacion") &&
+                (textNormalized.contains("maestros") || textNormalized.contains("mestres"))
+            ) {
+                score += 80
+            }
+            if (textNormalized.contains("lista unica") || textNormalized.contains("llista unica")) score += 30
+            if (urlLower.contains("lis_mae")) score += 70
+
+            if (score < 80) continue
+
+            val nearbyDate = extractNearbyDate(a.parent()?.parent()?.text().orEmpty(), a.parent()?.text().orEmpty(), a.text(), absUrl)
+            val fileName = absUrl.substringAfterLast("/").substringBefore("?").ifBlank { "lis_mae.pdf" }
+            candidates.add(
+                ScoredCandidate(
+                    DiscoveredPdfLink(
+                        url = absUrl,
+                        anchorText = a.text().trim(),
+                        contextDateIso = nearbyDate,
+                        fileName = fileName
+                    ),
+                    score
+                )
+            )
+        }
+
+        val best = candidates.maxByOrNull { it.score }
+        return if (best != null) {
+            ScrapeDiscoveryResult.Found(best.link, httpStatus)
+        } else {
+            ScrapeDiscoveryResult.NotFound(
+                httpStatus = httpStatus,
+                reason = "No se encontró el enlace «Listado de adjudicación Maestros - Lista única» en la página de resolución."
+            )
+        }
+    }
+
     fun headCheckPdf(url: String): HeadCheckResult {
-        if (!url.startsWith("https://", ignoreCase = true)) {
+        val safeUrl = normalizeHttpsGvaUrl(url)
+        if (!safeUrl.startsWith("https://", ignoreCase = true)) {
             return HeadCheckResult(false, errorMessage = "URL insegura (no HTTPS) bloqueada.")
         }
         val req = Request.Builder()
-            .url(url)
+            .url(safeUrl)
             .head()
             .header("User-Agent", USER_AGENT)
             .build()
@@ -496,11 +584,12 @@ class GvaScraper(
     }
 
     fun downloadPdfToTemp(url: String, destFile: File): PdfDownloadResult {
-        if (!url.startsWith("https://", ignoreCase = true)) {
+        val safeUrl = normalizeHttpsGvaUrl(url)
+        if (!safeUrl.startsWith("https://", ignoreCase = true)) {
             return PdfDownloadResult(false, errorMessage = "URL no HTTPS bloqueada por seguridad.")
         }
         val req = Request.Builder()
-            .url(url)
+            .url(safeUrl)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "application/pdf,*/*")
             .build()
@@ -556,7 +645,7 @@ class GvaScraper(
         for (t in texts) {
             if (t.isBlank()) continue
             MadridTime.parseSpanishDateToIso(t)?.let { return it }
-            val yyMmDd = Regex("""(\d{2})(\d{2})(\d{2})_pue_prov""", RegexOption.IGNORE_CASE).find(t)
+            val yyMmDd = Regex("""(\d{2})(\d{2})(\d{2})_(?:pue_prov|lis_mae)""", RegexOption.IGNORE_CASE).find(t)
             if (yyMmDd != null) {
                 val y = 2000 + yyMmDd.groupValues[1].toInt()
                 val m = yyMmDd.groupValues[2].toInt()
@@ -591,6 +680,8 @@ class GvaScraper(
     companion object {
         const val OFFICIAL_PAGE_URL =
             "https://ceice.gva.es/es/web/rrhh-educacion/convocatoria-y-peticion-telematica"
+        const val RESOLUCION_PAGE_URL =
+            "https://ceice.gva.es/es/web/rrhh-educacion/resolucion"
         const val GITHUB_FEED_BASE_URL =
             "https://raw.githubusercontent.com/tarsan1/Plazas-CV-App/gva-feed"
         const val DEFAULT_SERVER_FEED_URL = "$GITHUB_FEED_BASE_URL/latest.json"
@@ -616,8 +707,44 @@ class GvaScraper(
             "definit",
             "result",
             "particip",
-            "adjudicats"
+            "adjudicats",
+            "lis_sec"
         )
+
+        private val RESOLUCION_FORBIDDEN_TEXT_TERMS = listOf(
+            "secundaria",
+            "otros cuerpos",
+            "altres cossos",
+            "dificil",
+            "participantes",
+            "puestos ofertados",
+            "llocs oferits",
+            "vacantes ofertadas"
+        )
+
+        private val RESOLUCION_FORBIDDEN_URL_TERMS = listOf(
+            "lis_sec",
+            "sec_",
+            "dificil",
+            "_par",
+            "pue_def",
+            "pue_prov"
+        )
+
+        fun normalizeHttpsGvaUrl(rawUrl: String): String {
+            val trimmed = rawUrl.trim()
+            return if (trimmed.startsWith("http://", ignoreCase = true) && trimmed.contains("ceice.gva.es", ignoreCase = true)) {
+                val withoutScheme = trimmed.substring(7)
+                val hostNormalized = if (withoutScheme.startsWith("www.ceice.gva.es", ignoreCase = true)) {
+                    "ceice.gva.es" + withoutScheme.substring("www.ceice.gva.es".length)
+                } else {
+                    withoutScheme
+                }
+                "https://$hostNormalized"
+            } else {
+                trimmed
+            }
+        }
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)

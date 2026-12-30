@@ -28,26 +28,33 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 OFFICIAL_URL = "https://ceice.gva.es/es/web/rrhh-educacion/convocatoria-y-peticion-telematica"
+RESOLUCION_URL = "https://ceice.gva.es/es/web/rrhh-educacion/resolucion"
 DEFAULT_DATABASE_ID = "ai-studio-android-7a682c60-c9bc-4a06-9529-50549b6416c9"
 DEFAULT_PUBLIC_COLLECTION = "convocatorias_publicas"
 MAX_PLAZAS_PER_CHUNK = 150
 TMP_PDF = "/tmp/gva_admin_current.pdf"
 UA = "PlazasDocentesCV-AdminSync/1.0 (GitHub Actions)"
+DNI_NIE_RE = re.compile(r"\b[XYZxyz]?\d{7,8}[A-Za-z]\b|\b[A-Za-z]\d{7}[A-Za-z0-9]\b")
 
 ALLOWED_SPECS: dict[str, tuple[str, str, str]] = {
     "120": ("INFANTIL", "EDUCACIÓN INFANTIL", "CUERPO DE MAESTROS"),
     "121": ("INGLES", "INGLÉS (MAESTROS)", "CUERPO DE MAESTROS"),
     "128": ("PRIMARIA", "EDUCACIÓN PRIMARIA", "CUERPO DE MAESTROS"),
     "153": ("FPA", "FPA - MAESTROS", "CUERPO DE MAESTROS"),
-    "156": ("FPA", "FPA COMUNICACIÓN - INGLÉS", "CUERPO DE MAESTROS"),
 }
 
 FORBIDDEN_TEXT = [
     "definitiv", "resultado", "adjudicado", "participantes",
     "admitidos", "excluidos", "bolsa", "calendario",
-    "baremo", "resolucion", "renuncia",
+    "baremo", "resolucion", "renuncia", "dificil",
 ]
-FORBIDDEN_URL = ["adj_def", "definit", "result", "particip", "adjudicats"]
+FORBIDDEN_URL = ["adj_def", "definit", "result", "particip", "adjudicats", "dificil", "lis_sec"]
+
+RESOLUCION_FORBIDDEN_TEXT = [
+    "secundaria", "otros cuerpos", "altres cossos", "dificil",
+    "participantes", "puestos ofertados", "llocs oferits", "vacantes ofertadas",
+]
+RESOLUCION_FORBIDDEN_URL = ["lis_sec", "sec_", "dificil", "_par", "pue_def", "pue_prov"]
 
 COL_CENTRO_START = 0.049
 COL_LLOC_START = 0.343
@@ -69,6 +76,8 @@ COL_BOUNDARIES = [
 ROW_NUM_RE = re.compile(r"^\d{1,5}$")
 LLOC_RE = re.compile(r"^\d{6}$")
 SPEC_RE = re.compile(r"^([0-9A-Z]+)\s*-\s*(.+)$")
+RES_SPEC_RE = re.compile(r"^(120|121|128|153)\s*[/\-]\s*(.+)$")
+RES_CENTRO_RE = re.compile(r"(?<!\d)(\d{6})(?!\d)\s+(.+?)\((\d{8})\)\s*(.+)$")
 CENTRO_FIELD_RE = re.compile(r"^(.+?)\s*-\s*(\d{8})\s*-\s*(.+)$")
 ADJ_DATE_RE = re.compile(r"D[ÍI]A\s+(\d{1,2}/\d{1,2}/\d{4})", re.IGNORECASE)
 DOC_DATE_ONLY_RE = re.compile(r"^\d{1,2}/\d{1,2}/\d{4}$")
@@ -76,6 +85,7 @@ DATE_ANY_RE = re.compile(r"\d{1,2}/\d{1,2}/\d{4}")
 PAGE_FOOTER_RE = re.compile(r"^P[àa]g\.?\s+\d+\s+de\s+\d+$", re.IGNORECASE)
 ITI_SUBROW_RE = re.compile(r"^(\d{8})\s*:\s*(.+)$")
 HORAS_SUBROW_RE = re.compile(r"(\d+[.,]\d+\s*hores)", re.IGNORECASE)
+HORAS_RES_RE = re.compile(r"\b(\d+(?:[.,]\d+)?)\s*hor(?:as|es)\b", re.IGNORECASE)
 
 
 def norm(s: str) -> str:
@@ -87,6 +97,12 @@ def norm(s: str) -> str:
     ]:
         s = s.replace(a, b)
     return re.sub(r"\s+", " ", s).strip()
+
+
+def strip_pii(text: str) -> str:
+    if not text:
+        return ""
+    return DNI_NIE_RE.sub("[redacted]", text).strip()
 
 
 class LinkParser(HTMLParser):
@@ -221,6 +237,62 @@ def discover_official_pdf() -> tuple[str, str, str] | None:
         return None
     _, url, anchor = best
     file_name = url.rsplit("/", 1)[-1].split("?", 1)[0] or "pue_prov.pdf"
+    return url, file_name, anchor
+
+
+def discover_resolucion_maestros_pdf() -> tuple[str, str, str] | None:
+    """
+    Descubre en https://ceice.gva.es/es/web/rrhh-educacion/resolucion el PDF oficial
+    'Listado de adjudicación Maestros - Lista única' (*_lis_mae*.pdf),
+    rechazando estrictamente lis_sec / Secundaria y otros cuerpos / difícil cobertura.
+    """
+    req = urllib.request.Request(
+        RESOLUCION_URL,
+        headers={
+            "User-Agent": UA,
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "es-ES,es;q=0.9,ca;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        html = resp.read().decode("utf-8", errors="replace")
+        final_url = resp.geturl()
+
+    parser = LinkParser()
+    parser.feed(html)
+
+    best: tuple[int, str, str] | None = None
+    for href, text in parser.links:
+        abs_url = urllib.parse.urljoin(final_url, href)
+        if not abs_url.lower().startswith("https://"):
+            continue
+        t_norm = norm(text)
+        u_low = abs_url.lower()
+        if any(w in t_norm for w in RESOLUCION_FORBIDDEN_TEXT):
+            continue
+        if any(w in u_low for w in RESOLUCION_FORBIDDEN_URL):
+            continue
+        if ".pdf" not in u_low and "/documents/" not in u_low:
+            continue
+
+        score = 0
+        if "listado de adjudicacion maestros" in t_norm or "llistat d'adjudicacio mestres" in t_norm or "llistat d adjudicacio mestres" in t_norm:
+            score += 120
+        elif "adjudicacion" in t_norm and ("maestros" in t_norm or "mestres" in t_norm):
+            score += 80
+        if "lista unica" in t_norm or "llista unica" in t_norm:
+            score += 30
+        if "lis_mae" in u_low:
+            score += 70
+        if score < 80:
+            continue
+        if best is None or score > best[0]:
+            best = (score, abs_url, text)
+
+    if best is None:
+        return None
+    _, url, anchor = best
+    file_name = url.rsplit("/", 1)[-1].split("?", 1)[0] or "lis_mae.pdf"
     return url, file_name, anchor
 
 
@@ -482,9 +554,9 @@ def extract_filtered_plazas(pdf_path: str, pdf_url: str) -> dict[str, Any]:
         if plazas:
             prev = plazas[-1]
             if pending_obs:
-                prev["observaciones"] = re.sub(
+                prev["observaciones"] = strip_pii(re.sub(
                     r"\s+", " ", f"{prev['observaciones']} {' '.join(pending_obs)}"
-                ).strip()
+                ))
             if pending_req:
                 prev["reqLing"] = re.sub(
                     r"\s+", " ", f"{prev['reqLing']} {' '.join(pending_req)}"
@@ -633,12 +705,15 @@ def extract_filtered_plazas(pdf_path: str, pdf_url: str) -> dict[str, Any]:
                     "reqLing": req_s.strip(),
                     "itinerante": is_iti,
                     "itineranteDetalleJson": "[]",
-                    "observaciones": obs_s.strip(),
+                    "observaciones": strip_pii(obs_s),
                     "tipoPlaza": norm_tipo,
                     "esSustitucionConfirmada": is_sust,
                     "pdfPage": page_idx,
                     "pdfRowNumber": int(row_num_s),
                     "fechaAdjudicacion": eff_date,
+                    "fueAdjudicada": False,
+                    "situacionPlaza": "OFERTADA",
+                    "esAnonimizado": True,
                 })
             elif plazas:
                 if req_s and not clean_centro and not resolved_lloc and not tipo_s:
@@ -660,9 +735,226 @@ def extract_filtered_plazas(pdf_path: str, pdf_url: str) -> dict[str, Any]:
         "fechaAdjudicacion": final_adj,
         "fechaDocumento": final_doc,
         "titulo": f"Adjudicación continua {format_display_date(final_adj)}",
+        "tipoProcedimiento": "CONTINUA",
+        "tipoDocumento": "PUESTOS_PROVISIONALES",
+        "caracter": "PROVISIONAL",
+        "cuerpoDocente": "CUERPO DE MAESTROS",
         "totalPagesInPdf": page_count,
         "usefulPages": useful_pages,
         "totalRowsInPdf": total_rows,
+        "plazas": plazas,
+    }
+
+
+def extract_resolucion_maestros(pdf_path: str, pdf_url: str) -> dict[str, Any]:
+    """
+    Extrae de forma ESTRICTAMENTE ANONIMIZADA las plazas adjudicadas (status 'Adjudicat')
+    de las 4 especialidades de Maestros (120, 121, 128, 153) en *_lis_mae*.pdf.
+    NUNCA lee ni almacena nombres, apellidos, DNI, NIF ni NIE.
+    """
+    from pdfminer.high_level import extract_pages
+    from pdfminer.layout import LAParams, LTChar
+
+    today_iso = datetime.datetime.now(ZoneInfo("Europe/Madrid")).date().isoformat()
+    ctx_date = ""
+    m_url = re.search(r"(\d{2})(\d{2})(\d{2})_lis_mae", pdf_url, re.IGNORECASE)
+    if m_url:
+        y, mo, d = 2000 + int(m_url.group(1)), int(m_url.group(2)), int(m_url.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            ctx_date = f"{y:04d}-{mo:02d}-{d:02d}"
+
+    detected_adj = ""
+    detected_doc = ""
+    page_count = 0
+    total_adjudicadas = 0
+    plazas: list[dict[str, Any]] = []
+    dup_counter: dict[str, int] = {}
+
+    laparams = LAParams(char_margin=2.0, line_margin=0.5, boxes_flow=None)
+    for page_idx, lt_page in enumerate(extract_pages(pdf_path, laparams=laparams), start=1):
+        page_count = page_idx
+        raw_chars: list[Any] = []
+        collect_chars(lt_page, raw_chars, LTChar)
+        raw_page_str = "".join(c.get_text() for c in raw_chars)
+
+        if not detected_adj:
+            am = ADJ_DATE_RE.search(raw_page_str)
+            if am:
+                detected_adj = parse_spanish_date_iso(am.group(1)) or ""
+
+        # Skip sorting & clustering on pages with no target specialty or Adjudicat marker
+        if page_idx > 1 and not any(c in raw_page_str for c in ("120", "121", "128", "153")):
+            if "Adjudicat" in raw_page_str or "ADJUDICAT" in raw_page_str.upper():
+                total_adjudicadas += len(re.findall(r"\bAdjudicat\b", raw_page_str))
+            continue
+
+        lines = extract_page_lines(lt_page, LTChar)
+        # Re-read lines strictly ignoring personal-name column blocks
+        card: dict[str, Any] = {}
+
+        def commit_card(c: dict[str, Any]) -> None:
+            nonlocal total_adjudicadas
+            if not c.get("adjudicat"):
+                return
+            cc = c.get("centroCodigo", "")
+            lloc = c.get("lloc", "")
+            if not (cc and lloc):
+                return
+            total_adjudicadas += 1
+            spec_code = c.get("especialidadCodigo", "")
+            spec_meta = ALLOWED_SPECS.get(spec_code)
+            if not spec_meta:
+                return
+            esp_grupo, default_esp_name, default_cuerpo = spec_meta
+            eff_date = detected_adj or detected_doc or ctx_date or today_iso
+            horas_raw = c.get("horasRaw", "")
+            parsed_h = parse_horas(horas_raw)
+            h_inf = parsed_h is None
+            h_val = parsed_h if parsed_h is not None else 23.0
+            norm_tipo = normalize_tipo(c.get("tipoPlaza", ""))
+            is_sust = ("SUSTITU" in norm_tipo) or ("SUBSTITU" in norm_tipo)
+            prov = infer_prov(cc)
+
+            base_key = "|".join([
+                "ADJ",
+                eff_date,
+                esp_grupo,
+                spec_code,
+                cc,
+                lloc,
+                "FULL23" if h_inf else f"{h_val:.2f}",
+                norm_tipo,
+            ])
+            occ = dup_counter.get(base_key, 0) + 1
+            dup_counter[base_key] = occ
+            dedup_key = base_key if occ == 1 else f"{base_key}#{occ}"
+
+            plazas.append({
+                "dedupKey": dedup_key,
+                "especialidadGrupo": esp_grupo,
+                "especialidadCodigo": spec_code,
+                "especialidadNombre": c.get("especialidadNombre") or default_esp_name,
+                "cuerpo": default_cuerpo,
+                "provincia": prov,
+                "localidad": c.get("localidad", ""),
+                "pedania": "",
+                "centroCodigo": cc,
+                "centroNombre": c.get("centroNombre", ""),
+                "lloc": lloc,
+                "horasRaw": horas_raw,
+                "horas": h_val,
+                "horasInferidaCompleta": h_inf,
+                "reqLing": "",
+                "itinerante": False,
+                "itineranteDetalleJson": "[]",
+                "observaciones": "Adjudicada en resolución oficial GVA (datos anonimizados).",
+                "tipoPlaza": norm_tipo,
+                "esSustitucionConfirmada": is_sust,
+                "pdfPage": page_idx,
+                "pdfRowNumber": total_adjudicadas,
+                "fechaAdjudicacion": eff_date,
+                "fueAdjudicada": True,
+                "situacionPlaza": "ADJUDICADA",
+                "esAnonimizado": True,
+            })
+
+        for chunks in lines:
+            full_line = re.sub(r"\s+", " ", " ".join(ch[2] for ch in chunks)).strip()
+            if not full_line:
+                continue
+            if not detected_adj:
+                am = ADJ_DATE_RE.search(full_line)
+                if am:
+                    detected_adj = parse_spanish_date_iso(am.group(1)) or ""
+            if not detected_doc and DOC_DATE_ONLY_RE.match(full_line):
+                detected_doc = parse_spanish_date_iso(full_line) or ""
+
+            # Filter out name/DNI column before matching any plaza pattern
+            non_name_text = re.sub(
+                r"\s+",
+                " ",
+                " ".join(
+                    ch[2]
+                    for ch in chunks
+                    if (ch[0] >= 0.115 or re.search(r"\d{6}|\d{8}|hor[ae]s|VACANT|SUSTITU|SUBSTITU", ch[2], re.I))
+                ),
+            ).strip()
+
+            low_line = full_line.lower()
+            if any(marker in low_line for marker in ("no adjudicat", "desactivat", "ha participat", "no ha participat")):
+                commit_card(card)
+                card = {}
+                continue
+
+            if "petici" in low_line:
+                # Start of a new participant block; commit any pending complete card
+                commit_card(card)
+                card = {}
+                continue
+
+            cm = RES_CENTRO_RE.search(non_name_text) or RES_CENTRO_RE.search(full_line)
+            if cm:
+                if card.get("centroCodigo") and card.get("adjudicat"):
+                    commit_card(card)
+                    card = {}
+                card["lloc"] = cm.group(1).strip()
+                card["localidad"] = strip_pii(cm.group(2).strip())
+                card["centroCodigo"] = cm.group(3).strip()
+                card["centroNombre"] = strip_pii(cm.group(4).strip())
+
+            # Search specialty in each chunk (in case center + spec share y) or stripped line
+            spec_matched = False
+            for _, _, c_txt in chunks:
+                sm = RES_SPEC_RE.match(c_txt.strip())
+                if sm:
+                    card["especialidadCodigo"] = sm.group(1).strip()
+                    card["especialidadNombre"] = strip_pii(sm.group(2).strip())
+                    spec_matched = True
+                    break
+            if not spec_matched:
+                sm2 = re.search(r"\b(120|121|128|153)\s*[/\-]\s*([^\n\r]+)$", non_name_text)
+                if sm2:
+                    card["especialidadCodigo"] = sm2.group(1).strip()
+                    card["especialidadNombre"] = strip_pii(sm2.group(2).strip())
+
+            hm = HORAS_RES_RE.search(full_line)
+            if hm:
+                card["horasRaw"] = hm.group(0).strip()
+
+            up_line = full_line.upper()
+            if "VACANT" in up_line or "DETERMINAD" in up_line or "INDETERMINAD" in up_line:
+                for _, _, c_txt in chunks:
+                    cu = c_txt.upper()
+                    if "VACANT" in cu or "DETERMINAD" in cu or "INDETERMINAD" in cu:
+                        card["tipoPlaza"] = c_txt.strip()
+                        break
+
+            # Detect status "Adjudicat" cleanly without matching "No adjudicat" or header "ADJUDICACI..."
+            has_adj_status = any(
+                re.fullmatch(r"adjudicats?", c_txt.strip(), re.IGNORECASE)
+                for _, _, c_txt in chunks
+            )
+            if has_adj_status:
+                card["adjudicat"] = True
+                commit_card(card)
+                card = {}
+
+        commit_card(card)
+
+    final_adj = detected_adj or detected_doc or ctx_date or today_iso
+    final_doc = detected_doc or final_adj
+    useful_pages = len({p["pdfPage"] for p in plazas})
+    return {
+        "fechaAdjudicacion": final_adj,
+        "fechaDocumento": final_doc,
+        "titulo": f"Resolución Maestros {format_display_date(final_adj)}",
+        "tipoProcedimiento": "CONTINUA",
+        "tipoDocumento": "ADJUDICACION_MAESTROS",
+        "caracter": "DEFINITIVO",
+        "cuerpoDocente": "CUERPO DE MAESTROS",
+        "totalPagesInPdf": page_count,
+        "usefulPages": useful_pages,
+        "totalRowsInPdf": total_adjudicadas,
         "plazas": plazas,
     }
 
@@ -673,6 +965,7 @@ def write_convocatoria_to_firestore(
     owner_uid: str,
     sha256: str,
     pdf_url: str,
+    file_name: str,
     etag: str,
     last_mod: str,
     extracted: dict[str, Any],
@@ -684,14 +977,18 @@ def write_convocatoria_to_firestore(
     existing_snap = doc_ref.get()
     plazas: list[dict[str, Any]] = extracted["plazas"]
     chunks = [plazas[i:i + MAX_PLAZAS_PER_CHUNK] for i in range(0, len(plazas), MAX_PLAZAS_PER_CHUNK)]
+    tipo_doc = extracted.get("tipoDocumento") or "PUESTOS_PROVISIONALES"
+    caracter = extracted.get("caracter") or "PROVISIONAL"
+    tipo_proc = extracted.get("tipoProcedimiento") or "CONTINUA"
+    cuerpo_doc = extracted.get("cuerpoDocente") or "CUERPO DE MAESTROS"
 
     if existing_snap.exists:
         data = existing_snap.to_dict() or {}
         if data.get("sha256") == sha256 and data.get("chunkCount") == len(chunks):
-            print(f"Convocatoria {doc_id} ya existe completa en Firestore ({len(plazas)} plazas). 0 escrituras extra.")
+            print(f"Convocatoria {doc_id} ({tipo_doc}) ya existe completa en Firestore ({len(plazas)} plazas). 0 escrituras extra.")
             return False, 0, len(plazas)
 
-    # Calcular versionNumber para la misma fecha y desactivar versiones anteriores si existen
+    # Calcular versionNumber para la misma fecha + tipoDocumento + caracter (sin mezclar provisional y definitivo)
     fecha_adj = extracted["fechaAdjudicacion"]
     same_date_snaps = list(collection_ref.where("fechaAdjudicacion", "==", fecha_adj).stream())
     max_ver = 0
@@ -699,12 +996,15 @@ def write_convocatoria_to_firestore(
         if snap.id == doc_id:
             continue
         sdata = snap.to_dict() or {}
-        max_ver = max(max_ver, int(sdata.get("versionNumber") or 1))
-        if sdata.get("activeVersion") is True:
-            snap.reference.update({
-                "activeVersion": False,
-                "updatedAt": firestore.SERVER_TIMESTAMP,
-            })
+        other_tipo = sdata.get("tipoDocumento") or "PUESTOS_PROVISIONALES"
+        other_car = sdata.get("caracter") or "PROVISIONAL"
+        if other_tipo == tipo_doc and other_car == caracter:
+            max_ver = max(max_ver, int(sdata.get("versionNumber") or 1))
+            if sdata.get("activeVersion") is True:
+                snap.reference.update({
+                    "activeVersion": False,
+                    "updatedAt": firestore.SERVER_TIMESTAMP,
+                })
 
     version_number = max(1, max_ver + 1)
     conv_payload: dict[str, Any] = {
@@ -712,12 +1012,19 @@ def write_convocatoria_to_firestore(
         "sha256": sha256,
         "fechaAdjudicacion": fecha_adj,
         "fechaDocumento": extracted["fechaDocumento"],
+        "fechaPublicacion": extracted["fechaDocumento"],
         "titulo": extracted["titulo"][:300],
         "pdfUrl": pdf_url[:1000],
+        "nombreArchivo": file_name[:200],
         "pageCount": int(extracted["usefulPages"]),
         "versionNumber": version_number,
         "activeVersion": True,
         "source": "GVA_ADMIN_SYNC",
+        "tipoProcedimiento": tipo_proc[:64],
+        "tipoDocumento": tipo_doc[:64],
+        "caracter": caracter[:32],
+        "cuerpoDocente": cuerpo_doc[:128],
+        "esDificilCobertura": False,
         "totalRowsInPdf": int(extracted["totalRowsInPdf"]),
         "matchingRowsExtracted": len(plazas),
         "chunkCount": 0,
@@ -749,10 +1056,71 @@ def write_convocatoria_to_firestore(
         })
 
     print(
-        f"Escrita convocatoria {doc_id} en Firestore: {len(plazas)} plazas de las 4 especialidades "
+        f"Escrita convocatoria {doc_id} ({tipo_doc}/{caracter}) en Firestore: {len(plazas)} plazas de las 4 especialidades "
         f"({len(chunks)} lotes, versión v{version_number}, {extracted['usefulPages']}/{extracted['totalPagesInPdf']} págs útiles)."
     )
     return True, len(chunks), len(plazas)
+
+
+def process_single_pdf_target(
+    db: Any,
+    collection_ref: Any,
+    owner_uid: str,
+    dest_label: str,
+    pdf_url: str,
+    file_name: str,
+    is_resolucion: bool,
+    force_download: bool,
+    skip_url_cache: bool,
+) -> tuple[bool, int, int, str]:
+    etag, last_mod, _ = head_check(pdf_url)
+
+    if not force_download and not skip_url_cache:
+        try:
+            existing_by_url = list(collection_ref.where("pdfUrl", "==", pdf_url).limit(1).stream())
+            if existing_by_url:
+                edata = existing_by_url[0].to_dict() or {}
+                same_etag = bool(etag) and edata.get("etag") == etag
+                same_lm = bool(last_mod) and edata.get("lastModifiedHeader") == last_mod
+                if same_etag or same_lm or (not etag and not last_mod):
+                    print(f"PDF ya sincronizado en {dest_label} ({file_name}). Sin descarga ni escrituras.")
+                    return False, 0, int(edata.get("matchingRowsExtracted") or 0), file_name
+        except Exception as e:
+            print(f"Aviso en comprobación previa por URL ({file_name}): {e}")
+
+    req = urllib.request.Request(pdf_url, headers={"User-Agent": UA, "Accept": "application/pdf,*/*"})
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        data = resp.read()
+
+    if not data.startswith(b"%PDF"):
+        print(f"::warning::La respuesta descargada de {file_name} no tiene cabecera %PDF; se omite.")
+        return False, 0, 0, file_name
+
+    sha256 = hashlib.sha256(data).hexdigest()
+    with open(TMP_PDF, "wb") as f:
+        f.write(data)
+
+    try:
+        if is_resolucion:
+            extracted = extract_resolucion_maestros(TMP_PDF, pdf_url)
+        else:
+            extracted = extract_filtered_plazas(TMP_PDF, pdf_url)
+    finally:
+        if os.path.exists(TMP_PDF):
+            os.remove(TMP_PDF)
+
+    wrote, chunk_count, plaza_count = write_convocatoria_to_firestore(
+        db=db,
+        collection_ref=collection_ref,
+        owner_uid=owner_uid,
+        sha256=sha256,
+        pdf_url=pdf_url,
+        file_name=file_name,
+        etag=etag,
+        last_mod=last_mod,
+        extracted=extracted,
+    )
+    return wrote, chunk_count, plaza_count, file_name
 
 
 def set_output(name: str, value: str) -> None:
@@ -786,72 +1154,64 @@ def main() -> int:
         owner_uid = "gva_admin_sync"
         dest_label = target_col_name
 
+    targets: list[tuple[str, str, bool]] = []
     if manual_pdf_url:
         if not manual_pdf_url.startswith("https://"):
             print("::error::GVA_PDF_URL debe empezar por https://")
             return 1
-        pdf_url = manual_pdf_url
-        file_name = pdf_url.rsplit("/", 1)[-1].split("?", 1)[0] or "pue_prov.pdf"
+        low = manual_pdf_url.lower()
+        if "lis_sec" in low or "dificil" in low:
+            print("::error::URL rechazada: no se permiten lis_sec ni difícil cobertura.")
+            return 1
+        file_name = manual_pdf_url.rsplit("/", 1)[-1].split("?", 1)[0] or "gva.pdf"
+        targets.append((manual_pdf_url, file_name, "lis_mae" in low))
     else:
-        found = discover_official_pdf()
-        if found is None:
-            print("Sin enlace provisional de puestos ofertados en la web oficial de la GVA.")
-            set_output("wrote_firestore", "false")
-            return 0
-        pdf_url, file_name, _ = found
+        found_pue = discover_official_pdf()
+        if found_pue is not None:
+            targets.append((found_pue[0], found_pue[1], False))
+        else:
+            print("Sin enlace provisional de puestos ofertados en convocatoria-y-peticion-telematica.")
 
-    etag, last_mod, content_len = head_check(pdf_url)
+        found_res = discover_resolucion_maestros_pdf()
+        if found_res is not None:
+            targets.append((found_res[0], found_res[1], True))
+        else:
+            print("Sin enlace de resolución de adjudicación de Maestros en resolucion.")
 
-    # Comprobación rápida previa antes de descargar el PDF completo (0 MB si ya existe igual)
-    if not force_download and not manual_pdf_url:
-        try:
-            existing_by_url = list(collection_ref.where("pdfUrl", "==", pdf_url).limit(1).stream())
-            if existing_by_url:
-                edata = existing_by_url[0].to_dict() or {}
-                same_etag = bool(etag) and edata.get("etag") == etag
-                same_lm = bool(last_mod) and edata.get("lastModifiedHeader") == last_mod
-                if same_etag or same_lm or (not etag and not last_mod):
-                    print(f"PDF ya sincronizado en {dest_label} ({pdf_url}). Sin descarga ni escrituras.")
-                    set_output("wrote_firestore", "false")
-                    return 0
-        except Exception as e:
-            print(f"Aviso en comprobación previa por URL (se continúa con descarga/SHA): {e}")
-
-    req = urllib.request.Request(pdf_url, headers={"User-Agent": UA, "Accept": "application/pdf,*/*"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        data = resp.read()
-
-    if not data.startswith(b"%PDF"):
-        print("::warning::La respuesta descargada no tiene cabecera %PDF; se omite.")
+    if not targets:
         set_output("wrote_firestore", "false")
         return 0
 
-    sha256 = hashlib.sha256(data).hexdigest()
-    with open(TMP_PDF, "wb") as f:
-        f.write(data)
+    any_wrote = False
+    total_chunks = 0
+    total_plazas = 0
+    last_url = ""
+    written_files: list[str] = []
 
-    try:
-        extracted = extract_filtered_plazas(TMP_PDF, pdf_url)
-    finally:
-        if os.path.exists(TMP_PDF):
-            os.remove(TMP_PDF)
+    for pdf_url, file_name, is_resolucion in targets:
+        wrote, chunk_count, plaza_count, fname = process_single_pdf_target(
+            db=db,
+            collection_ref=collection_ref,
+            owner_uid=owner_uid,
+            dest_label=dest_label,
+            pdf_url=pdf_url,
+            file_name=file_name,
+            is_resolucion=is_resolucion,
+            force_download=force_download,
+            skip_url_cache=bool(manual_pdf_url),
+        )
+        if wrote:
+            any_wrote = True
+            total_chunks += chunk_count
+            total_plazas += plaza_count
+            last_url = pdf_url
+            written_files.append(fname)
 
-    wrote, chunk_count, plaza_count = write_convocatoria_to_firestore(
-        db=db,
-        collection_ref=collection_ref,
-        owner_uid=owner_uid,
-        sha256=sha256,
-        pdf_url=pdf_url,
-        etag=etag,
-        last_mod=last_mod,
-        extracted=extracted,
-    )
-
-    set_output("wrote_firestore", "true" if wrote else "false")
-    set_output("pdf_url", pdf_url)
-    set_output("file_name", file_name)
-    set_output("plaza_count", str(plaza_count))
-    set_output("chunk_count", str(chunk_count))
+    set_output("wrote_firestore", "true" if any_wrote else "false")
+    set_output("pdf_url", last_url or targets[0][0])
+    set_output("file_name", ", ".join(written_files) if written_files else targets[0][1])
+    set_output("plaza_count", str(total_plazas))
+    set_output("chunk_count", str(total_chunks))
     set_output("dest_path", dest_label)
     return 0
 

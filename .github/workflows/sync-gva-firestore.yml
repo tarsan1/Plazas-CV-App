@@ -25,7 +25,7 @@ env:
 
 jobs:
   sync-gva-firestore:
-    name: Descargar PDF GVA (4 especialidades) y escribir en Firestore
+    name: Descargar oferta y resolución GVA Maestros (4 esp.) a Firestore
     runs-on: ubuntu-latest
 
     steps:
@@ -42,7 +42,7 @@ jobs:
           python3 -m pip install --quiet --upgrade pip
           python3 -m pip install --quiet firebase-admin pdfminer.six
 
-      - name: Descargar PDF de la GVA, filtrar 4 especialidades y escribir en Firestore
+      - name: Descargar oferta provisional y resolución Maestros GVA (4 esp.) a Firestore
         id: sync
         env:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}

@@ -110,6 +110,9 @@ interface CentroDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIgnore(items: List<CentroEntity>)
 
+    @Query("DELETE FROM centros WHERE codigo IN (:codigos)")
+    suspend fun deleteByCodigos(codigos: List<String>)
+
     @Query("DELETE FROM centros")
     suspend fun deleteAll()
 }

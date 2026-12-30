@@ -21,7 +21,6 @@ import com.example.data.holidays.HolidayManager
 import com.example.data.holidays.MadridTime
 import com.example.data.model.StorageUsageSummary
 import com.example.data.network.GvaScraper
-import com.example.data.network.RemoteFeedResult
 import com.example.data.network.ScrapeDiscoveryResult
 import com.example.data.notifications.NotificationHelper
 import com.example.data.pdf.ExtractedPlaza
@@ -39,6 +38,36 @@ sealed class SyncCheckOutcome {
     data class NoChanges(val message: String) : SyncCheckOutcome()
     data class Skipped(val reason: String) : SyncCheckOutcome()
     data class Error(val message: String) : SyncCheckOutcome()
+}
+
+sealed class MemoryPdfParseResult {
+    data class Parsed(
+        val sha256: String,
+        val fechaAdjudicacion: String,
+        val fechaDocumento: String,
+        val titulo: String,
+        val pdfUrl: String,
+        val pageCount: Int,
+        val totalRowsDetected: Int,
+        val plazas: List<ExtractedPlaza>,
+        val source: String,
+        val etag: String? = null,
+        val lastModifiedHeader: String? = null
+    ) : MemoryPdfParseResult()
+
+    data class NoChanges(val message: String) : MemoryPdfParseResult()
+    data class Error(val message: String) : MemoryPdfParseResult()
+}
+
+sealed class TrimPdfOpenResult {
+    data class Ready(
+        val file: File,
+        val savedPageCount: Int,
+        val totalSourcePages: Int,
+        val fromCache: Boolean
+    ) : TrimPdfOpenResult()
+
+    data class Unavailable(val message: String) : TrimPdfOpenResult()
 }
 
 class AppRepository(
@@ -76,32 +105,7 @@ class AppRepository(
             return@withContext SyncCheckOutcome.Skipped(msg)
         }
 
-        var discoveredFromFeed: RemoteFeedResult.Found? = null
-        if (settings.useServerFeed) {
-            when (val feed = scraper.checkRemoteFeed(previousEtag = settings.serverFeedEtag)) {
-                is RemoteFeedResult.NotModified -> {
-                    logCheck(trigger, "SIN_CAMBIOS_SERVIDOR", 304, null, "Sin novedades en el servidor (HTTP 304).", start)
-                    return@withContext SyncCheckOutcome.NoChanges("Sin publicaciones nuevas (comprobado en servidor).")
-                }
-                is RemoteFeedResult.NotFound -> {
-                    feed.feedEtag?.let { et -> prefs.update { it.copy(serverFeedEtag = et) } }
-                    logCheck(trigger, "SIN_CAMBIOS_SERVIDOR", 200, null, feed.reason, start)
-                    return@withContext SyncCheckOutcome.NoChanges(feed.reason)
-                }
-                is RemoteFeedResult.Found -> {
-                    discoveredFromFeed = feed
-                }
-                is RemoteFeedResult.Unavailable -> {
-                    // Only reached on an explicit manual tap ("Comprobar ahora") if the server feed isn't live yet.
-                }
-            }
-        }
-
-        val discovery: ScrapeDiscoveryResult = if (discoveredFromFeed != null) {
-            ScrapeDiscoveryResult.Found(discoveredFromFeed.link, 200)
-        } else {
-            scraper.discoverOfficialPdfLink()
-        }
+        val discovery: ScrapeDiscoveryResult = scraper.discoverOfficialPdfLink()
 
         when (discovery) {
             is ScrapeDiscoveryResult.NotFound -> {
@@ -119,19 +123,10 @@ class AppRepository(
             is ScrapeDiscoveryResult.Found -> {
                 consecutiveErrors = 0
                 val link = discovery.link
-                val headEtag: String?
-                val headLastMod: String?
-                val headLen: Long
-                if (discoveredFromFeed != null) {
-                    headEtag = discoveredFromFeed.etag
-                    headLastMod = discoveredFromFeed.lastModified
-                    headLen = discoveredFromFeed.contentLength
-                } else {
-                    val head = scraper.headCheckPdf(link.url)
-                    headEtag = head.etag
-                    headLastMod = head.lastModified
-                    headLen = head.contentLength
-                }
+                val head = scraper.headCheckPdf(link.url)
+                val headEtag: String? = head.etag
+                val headLastMod: String? = head.lastModified
+                val headLen: Long = head.contentLength
                 val latest = database.convocatoriaDao().getLatestActive()
 
                 if (latest != null && latest.pdfUrl == link.url) {
@@ -139,9 +134,7 @@ class AppRepository(
                     val sameLastMod = !headLastMod.isNullOrBlank() && headLastMod == latest.lastModifiedHeader
                     val sameLen = headLen > 0 && headLen == latest.pdfFileSize
                     if (sameEtag || (sameLastMod && sameLen)) {
-                        discoveredFromFeed?.feedEtag?.let { et -> prefs.update { it.copy(serverFeedEtag = et) } }
-                        val code = if (discoveredFromFeed != null) "SIN_CAMBIOS_SERVIDOR" else "SIN_CAMBIOS"
-                        logCheck(trigger, code, discovery.httpStatus, link.url, "Sin cambios respecto a ${MadridTime.formatDisplayDate(latest.fechaAdjudicacion)}.", start)
+                        logCheck(trigger, "SIN_CAMBIOS", discovery.httpStatus, link.url, "Sin cambios respecto a ${MadridTime.formatDisplayDate(latest.fechaAdjudicacion)}.", start)
                         return@withContext SyncCheckOutcome.NoChanges("Sin publicaciones nuevas (última: ${MadridTime.formatDisplayDate(latest.fechaAdjudicacion)}).")
                     }
                 }
@@ -158,7 +151,6 @@ class AppRepository(
                 val existingBySha = database.convocatoriaDao().getBySha256(sha)
                 if (existingBySha != null) {
                     dl.file.delete()
-                    discoveredFromFeed?.feedEtag?.let { et -> prefs.update { it.copy(serverFeedEtag = et) } }
                     val msg = "PDF ya archivado (${MadridTime.formatDisplayDate(existingBySha.fechaAdjudicacion)})."
                     logCheck(trigger, "SIN_CAMBIOS", dl.httpStatus, link.url, msg, start)
                     return@withContext SyncCheckOutcome.NoChanges(msg)
@@ -174,10 +166,140 @@ class AppRepository(
                     startMillis = start,
                     httpStatus = dl.httpStatus
                 )
-                discoveredFromFeed?.feedEtag?.let { et -> prefs.update { it.copy(serverFeedEtag = et) } }
                 dl.file.delete()
                 outcome
             }
+        }
+    }
+
+    /**
+     * Fetches the latest official GVA PDF into a temporary cache file, extracts the 4 allowed
+     * Maestros specialties into RAM, and deletes the temp file immediately. Never writes
+     * convocatorias, plazas, or PDF archives to Room or internal storage.
+     */
+    suspend fun fetchAndParseOfficialPdf(
+        existingShas: Set<String> = emptySet(),
+        latestPdfUrl: String? = null,
+        latestEtag: String? = null,
+        latestLastMod: String? = null,
+        latestDisplayDate: String? = null
+    ): MemoryPdfParseResult = withContext(Dispatchers.IO) {
+        val settings = prefs.getCurrent()
+        if (!isNetworkAvailable(settings.wifiOnly)) {
+            val msg = if (settings.wifiOnly) {
+                "Esperando conexión Wi-Fi (opción activada)."
+            } else {
+                "Sin conexión a Internet."
+            }
+            return@withContext MemoryPdfParseResult.Error(msg)
+        }
+
+        val discovery: ScrapeDiscoveryResult = scraper.discoverOfficialPdfLink()
+        when (discovery) {
+            is ScrapeDiscoveryResult.NotFound -> MemoryPdfParseResult.NoChanges(discovery.reason)
+            is ScrapeDiscoveryResult.Error -> MemoryPdfParseResult.Error(discovery.message)
+            is ScrapeDiscoveryResult.Found -> {
+                val link = discovery.link
+                val head = scraper.headCheckPdf(link.url)
+                if (!latestPdfUrl.isNullOrBlank() && latestPdfUrl == link.url) {
+                    val sameEtag = !head.etag.isNullOrBlank() && head.etag == latestEtag
+                    val sameLastMod = !head.lastModified.isNullOrBlank() && head.lastModified == latestLastMod
+                    if (sameEtag || sameLastMod) {
+                        val dateInfo = latestDisplayDate?.takeIf { it.isNotBlank() }?.let { " (última: $it)" }.orEmpty()
+                        return@withContext MemoryPdfParseResult.NoChanges("Sin publicaciones nuevas$dateInfo.")
+                    }
+                }
+
+                val tempFile = File(context.cacheDir, "mem_dl_${System.currentTimeMillis()}.pdf")
+                try {
+                    val dl = scraper.downloadPdfToTemp(link.url, tempFile)
+                    if (!dl.success || dl.file == null) {
+                        return@withContext MemoryPdfParseResult.Error(
+                            dl.errorMessage ?: "Fallo al descargar el PDF."
+                        )
+                    }
+                    val sha = GvaPdfExtractor.sha256(dl.file)
+                    if (sha in existingShas) {
+                        return@withContext MemoryPdfParseResult.NoChanges(
+                            "Este listado ya está cargado desde Firestore."
+                        )
+                    }
+                    val equivalences = database.especialidadDao().getAll()
+                        .filter { it.codigo in SpecialtyDefaults.ALLOWED_CODES }
+                        .ifEmpty { SpecialtyDefaults.initialEquivalences() }
+                    val result = pdfExtractor.extractFromFile(dl.file, equivalences)
+                    if (result is PdfExtractionResult.Failure) {
+                        return@withContext MemoryPdfParseResult.Error(result.message)
+                    }
+                    val ok = result as PdfExtractionResult.Success
+                    val filtered = ok.targetPlazas.filter { it.especialidadCodigo in SpecialtyDefaults.ALLOWED_CODES }
+                    val usefulPages = filtered.map { it.pdfPage }.filter { it >= 1 }.distinct().size
+                    MemoryPdfParseResult.Parsed(
+                        sha256 = sha,
+                        fechaAdjudicacion = ok.fechaAdjudicacion,
+                        fechaDocumento = ok.fechaDocumento,
+                        titulo = ok.titulo,
+                        pdfUrl = link.url,
+                        pageCount = if (usefulPages > 0) usefulPages else ok.pageCount,
+                        totalRowsDetected = ok.totalRowsDetected,
+                        plazas = filtered,
+                        source = "WEB_MANUAL",
+                        etag = dl.etag ?: head.etag,
+                        lastModifiedHeader = dl.lastModified ?: head.lastModified
+                    )
+                } catch (e: Exception) {
+                    MemoryPdfParseResult.Error("Error analizando PDF: ${e.message ?: "error desconocido"}")
+                } finally {
+                    tempFile.delete()
+                }
+            }
+        }
+    }
+
+    /**
+     * Copies a user-selected PDF to a temporary cache file, parses strictly the 4 allowed
+     * Maestros specialties into RAM, and deletes the temp file immediately without touching Room.
+     */
+    suspend fun parsePdfFromUri(
+        uri: Uri,
+        existingShas: Set<String> = emptySet()
+    ): MemoryPdfParseResult = withContext(Dispatchers.IO) {
+        val tempFile = File(context.cacheDir, "mem_import_${System.currentTimeMillis()}.pdf")
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tempFile).use { output -> input.copyTo(output) }
+            } ?: return@withContext MemoryPdfParseResult.Error("No se pudo abrir el archivo PDF seleccionado.")
+
+            val sha = GvaPdfExtractor.sha256(tempFile)
+            if (sha in existingShas) {
+                return@withContext MemoryPdfParseResult.NoChanges("Este PDF ya está cargado desde Firestore.")
+            }
+
+            val equivalences = database.especialidadDao().getAll()
+                .filter { it.codigo in SpecialtyDefaults.ALLOWED_CODES }
+                .ifEmpty { SpecialtyDefaults.initialEquivalences() }
+            val result = pdfExtractor.extractFromFile(tempFile, equivalences)
+            if (result is PdfExtractionResult.Failure) {
+                return@withContext MemoryPdfParseResult.Error(result.message)
+            }
+            val ok = result as PdfExtractionResult.Success
+            val filtered = ok.targetPlazas.filter { it.especialidadCodigo in SpecialtyDefaults.ALLOWED_CODES }
+            val usefulPages = filtered.map { it.pdfPage }.filter { it >= 1 }.distinct().size
+            MemoryPdfParseResult.Parsed(
+                sha256 = sha,
+                fechaAdjudicacion = ok.fechaAdjudicacion,
+                fechaDocumento = ok.fechaDocumento,
+                titulo = ok.titulo,
+                pdfUrl = "",
+                pageCount = if (usefulPages > 0) usefulPages else ok.pageCount,
+                totalRowsDetected = ok.totalRowsDetected,
+                plazas = filtered,
+                source = "IMPORT_LOCAL"
+            )
+        } catch (e: Exception) {
+            MemoryPdfParseResult.Error("Error importando PDF: ${e.message ?: "error desconocido"}")
+        } finally {
+            tempFile.delete()
         }
     }
 
@@ -205,9 +327,120 @@ class AppRepository(
             trigger = "FIRESTORE_RESTORE",
             startMillis = System.currentTimeMillis(),
             httpStatus = 200,
-            notifyUser = false
+            notifyUser = false,
+            tipoDocumento = doc.tipoDocumento ?: "PUESTOS_PROVISIONALES",
+            caracter = doc.caracter ?: "PROVISIONAL"
         )
         outcome is SyncCheckOutcome.NewPublication || outcome is SyncCheckOutcome.UpdatedPublication
+    }
+
+    fun getExistingTrimmedPdfFile(fechaAdjudicacion: String, sha256: String, explicitPath: String = ""): File? {
+        if (explicitPath.isNotBlank()) {
+            val f = File(explicitPath)
+            if (f.exists() && f.length() > 0L) return f
+        }
+        val cleanSha = sha256.lowercase().replace(Regex("[^a-z0-9]"), "")
+        if (cleanSha.length >= 8) {
+            val canonical = File(pdfArchiveDir, "${fechaAdjudicacion}_${cleanSha.take(12)}_4esp.pdf")
+            if (canonical.exists() && canonical.length() > 0L) return canonical
+            val legacy = File(pdfArchiveDir, "${fechaAdjudicacion}_${cleanSha.take(10)}.pdf")
+            if (legacy.exists() && legacy.length() > 0L) return legacy
+        }
+        return null
+    }
+
+    suspend fun listCachedTrimmedPdfInfo(): Map<String, Pair<String, Long>> = withContext(Dispatchers.IO) {
+        val out = LinkedHashMap<String, Pair<String, Long>>()
+        pdfArchiveDir.listFiles()?.forEach { f ->
+            if (!f.isFile || f.length() <= 0L) return@forEach
+            val match = Regex("""^\d{4}-\d{2}-\d{2}_([a-f0-9]{8,12})(?:_4esp)?\.pdf$""", RegexOption.IGNORE_CASE)
+                .find(f.name) ?: return@forEach
+            val shaPrefix = match.groupValues[1].lowercase()
+            out[shaPrefix] = f.absolutePath to f.length()
+        }
+        out
+    }
+
+    /**
+     * Downloads the published GVA PDF into a temporary cache file, extracts ONLY the pages
+     * containing any of the 4 allowed Maestros specialties (120, 121, 128, 153) into `filesDir/pdfs/`,
+     * and deletes the temporary full PDF immediately in `finally`.
+     */
+    suspend fun prepareTrimmedPdfForConvocatoria(
+        conv: ConvocatoriaEntity,
+        hintPages: Collection<Int> = emptySet()
+    ): TrimPdfOpenResult = withContext(Dispatchers.IO) {
+        val existing = getExistingTrimmedPdfFile(
+            fechaAdjudicacion = conv.fechaAdjudicacion,
+            sha256 = conv.pdfSha256,
+            explicitPath = conv.pdfLocalPath
+        )
+        if (existing != null) {
+            val pageCount = runCatching {
+                com.tom_roush.pdfbox.pdmodel.PDDocument.load(existing).use { it.numberOfPages }
+            }.getOrDefault(conv.pdfPageCount.coerceAtLeast(1))
+            return@withContext TrimPdfOpenResult.Ready(
+                file = existing,
+                savedPageCount = pageCount,
+                totalSourcePages = pageCount,
+                fromCache = true
+            )
+        }
+
+        val normalizedUrl = GvaScraper.normalizeHttpsGvaUrl(conv.pdfUrl)
+        if (normalizedUrl.isBlank()) {
+            return@withContext TrimPdfOpenResult.Unavailable(
+                "Esta convocatoria no tiene URL oficial disponible para descargar."
+            )
+        }
+
+        val settings = prefs.getCurrent()
+        if (!isNetworkAvailable(settings.wifiOnly)) {
+            val msg = if (settings.wifiOnly) {
+                "Esperando Wi-Fi (opción «Solo mediante Wi-Fi» activada en Ajustes)."
+            } else {
+                "Sin conexión a Internet para descargar las hojas de tus 4 especialidades."
+            }
+            return@withContext TrimPdfOpenResult.Unavailable(msg)
+        }
+
+        val cleanSha = conv.pdfSha256.lowercase().replace(Regex("[^a-z0-9]"), "").ifBlank { "doc" }
+        val targetFile = File(pdfArchiveDir, "${conv.fechaAdjudicacion}_${cleanSha.take(12)}_4esp.pdf")
+        val tempFullPdf = File(context.cacheDir, "tmp_trim_${cleanSha.take(12)}_${System.currentTimeMillis()}.pdf")
+
+        try {
+            val dl = scraper.downloadPdfToTemp(normalizedUrl, tempFullPdf)
+            if (!dl.success || dl.file == null || !dl.file.exists() || dl.file.length() == 0L) {
+                return@withContext TrimPdfOpenResult.Unavailable(
+                    dl.errorMessage ?: "No se pudo descargar el PDF oficial desde GVA."
+                )
+            }
+            val eq = database.especialidadDao().getAll()
+                .filter { it.codigo in SpecialtyDefaults.ALLOWED_CODES }
+                .ifEmpty { SpecialtyDefaults.initialEquivalences() }
+            when (
+                val trim = pdfExtractor.extractTargetSpecialtyPages(
+                    sourceFile = dl.file,
+                    targetFile = targetFile,
+                    hintPages = hintPages,
+                    equivalences = eq
+                )
+            ) {
+                is com.example.data.pdf.PdfTrimResult.Success -> TrimPdfOpenResult.Ready(
+                    file = trim.file,
+                    savedPageCount = trim.savedPageCount,
+                    totalSourcePages = trim.totalSourcePages,
+                    fromCache = false
+                )
+                is com.example.data.pdf.PdfTrimResult.NoMatchingPages -> TrimPdfOpenResult.Unavailable(
+                    "Este PDF (${trim.totalSourcePages} hojas) no contiene hojas de las especialidades 120, 121, 128 ni 153."
+                )
+                is com.example.data.pdf.PdfTrimResult.Error -> TrimPdfOpenResult.Unavailable(trim.message)
+            }
+        } finally {
+            // Mandatory: never retain full un-trimmed PDF on device
+            tempFullPdf.delete()
+        }
     }
 
     suspend fun importPdfFromUri(uri: Uri): SyncCheckOutcome = withContext(Dispatchers.IO) {
@@ -323,7 +556,9 @@ class AppRepository(
         trigger: String,
         startMillis: Long,
         httpStatus: Int?,
-        notifyUser: Boolean
+        notifyUser: Boolean,
+        tipoDocumento: String = "PUESTOS_PROVISIONALES",
+        caracter: String = "PROVISIONAL"
     ): SyncCheckOutcome {
         val strictPlazas = targetPlazas.filter {
             it.especialidadCodigo in SpecialtyDefaults.ALLOWED_CODES
@@ -361,7 +596,9 @@ class AppRepository(
             totalRowsInPdf = totalRowsDetected,
             matchingRowsExtracted = strictPlazas.size,
             etag = etag,
-            lastModifiedHeader = lastModified
+            lastModifiedHeader = lastModified,
+            tipoDocumento = tipoDocumento,
+            caracter = caracter
         )
 
         val convId = database.convocatoriaDao().insert(convEntity)
@@ -429,7 +666,8 @@ class AppRepository(
                 pdfRowNumber = p.pdfRowNumber,
                 fechaAdjudicacion = p.fechaAdjudicacion,
                 diffStatus = diffStatus,
-                isVisible = true
+                isVisible = true,
+                situacionPlaza = p.situacionPlaza
             )
         }
 
@@ -459,7 +697,7 @@ class AppRepository(
         // Notify if matching specialties exist
         val settings = prefs.getCurrent()
         val countsByGroup = strictPlazas.groupingBy { it.especialidadGrupo }.eachCount()
-        if (notifyUser && (!isUpdateVersion || settings.notifyOnUpdatedVersion)) {
+        if (notifyUser && settings.notifyOnNewDocument && (!isUpdateVersion || settings.notifyOnUpdatedVersion)) {
             notificationHelper.notifyNewPlazasIfNotSent(
                 convocatoriaId = convId,
                 pdfSha256 = sha256,
@@ -545,7 +783,8 @@ class AppRepository(
                 esSustitucionConfirmada = p.esSustitucionConfirmada,
                 pdfPage = p.pdfPage,
                 pdfRowNumber = p.pdfRowNumber,
-                fechaAdjudicacion = p.fechaAdjudicacion
+                fechaAdjudicacion = p.fechaAdjudicacion,
+                situacionPlaza = p.situacionPlaza
             )
         }
         if (entities.isNotEmpty()) {
@@ -694,7 +933,13 @@ class AppRepository(
             }
         }
         context.cacheDir.listFiles()?.forEach { f ->
-            if (f.isFile && (f.name.startsWith("download_") || f.name.startsWith("import_"))) {
+            if (f.isFile && (
+                    f.name.startsWith("download_") ||
+                        f.name.startsWith("import_") ||
+                        f.name.startsWith("tmp_trim_") ||
+                        f.name.startsWith("mem_")
+                    )
+            ) {
                 val len = f.length()
                 if (f.delete()) freedExtras += len
             }

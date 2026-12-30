@@ -65,6 +65,50 @@
           "type": "string",
           "description": "Optional HTTP Last-Modified header of the official PDF."
         },
+        "nombreArchivo": {
+          "type": "string",
+          "description": "Original PDF filename preserved from source URL."
+        },
+        "tipoProcedimiento": {
+          "type": "string",
+          "description": "Procedure type: CONTINUA, DIFICIL_COBERTURA, DEFINITIVA, OTRO."
+        },
+        "tipoDocumento": {
+          "type": "string",
+          "description": "Document type: PUESTOS_PROVISIONALES, ADJUDICACION_MAESTROS, PARTICIPANTES, PUESTOS_DEFINITIVOS, ANEXO_ADJUDICACION, OTRO."
+        },
+        "caracter": {
+          "type": "string",
+          "description": "Document character: PROVISIONAL, DEFINITIVO, NO_ESPECIFICADO."
+        },
+        "cuerpoDocente": {
+          "type": "string",
+          "description": "Teaching body verified for the document (CUERPO DE MAESTROS)."
+        },
+        "fechaPublicacion": {
+          "type": "string",
+          "description": "Publication date ISO or label extracted from header."
+        },
+        "esDificilCobertura": {
+          "type": "boolean",
+          "description": "Whether the procedure is dificil cobertura."
+        },
+        "aiAnalyzed": {
+          "type": "boolean",
+          "description": "Whether the document was analyzed and validated by Gemini AI."
+        },
+        "aiSummary": {
+          "type": "string",
+          "description": "Brief AI-generated summary of document contents."
+        },
+        "notaValidacion": {
+          "type": "string",
+          "description": "Validation notes such as DANA suspension or filename/content date discrepancy."
+        },
+        "duplicadoDe": {
+          "type": "string",
+          "description": "Optional SHA-256 or document id if this PDF duplicates another record."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

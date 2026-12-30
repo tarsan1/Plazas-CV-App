@@ -32,7 +32,8 @@ object PlazaDataContextBuilder {
         allPlazas: List<PlazaConCentro>,
         colegios: List<ColegioSummary>,
         centros: List<CentroEntity>,
-        forDocument: Boolean = false
+        forDocument: Boolean = false,
+        allMixedForPersistence: List<PlazaConCentro> = allPlazas
     ): String {
         val sb = StringBuilder(if (forDocument) 24576 else 10240)
         val todayIso = MadridTime.todayIso()
@@ -50,7 +51,7 @@ object PlazaDataContextBuilder {
 
         sb.appendLine("FECHA_HOY_MADRID: $todayIso")
         sb.appendLine("FECHAS_VENTANAS: 30d>=$cutoff30 | 3m(90d)>=$cutoff90 | 12m(365d)>=$cutoff365")
-        sb.appendLine("ESPECIALIDADES_APP: 120=INFANTIL, 121=INGLES, 128=PRIMARIA, 153=FPA_MAESTROS, 156=FPA_INGLES")
+        sb.appendLine("ESPECIALIDADES_APP: 120=INFANTIL, 121=INGLES, 128=PRIMARIA, 153=FPA_MAESTROS")
         sb.appendLine("CONVOCATORIAS_ACTIVAS_TOTAL: ${activeConvs.size}")
         if (activeConvs.isEmpty()) {
             sb.appendLine("ESTADO_DATOS: Aún no hay convocatorias ni plazas descargadas en la app.")
@@ -188,6 +189,54 @@ object PlazaDataContextBuilder {
         }
 
         sb.appendLine("\nCENTROS_GEOLOCALIZADOS: ${centros.count { it.latitud != null && it.longitud != null }}/${centros.size}")
+
+        val persistenceMetrics = com.example.data.pdf.PlazaPersistenceAnalyzer.analyzeWithConvocatorias(
+            allPlazas = allMixedForPersistence,
+            convocatorias = convocatorias
+        )
+        if (persistenceMetrics.isNotEmpty()) {
+            val repeatedOpen = persistenceMetrics.filter {
+                it.estadoCobertura == com.example.data.pdf.CoverageStatus.REITERADA_NO_CUBIERTA
+            }
+            val desertedLatest = persistenceMetrics.filter {
+                it.estadoCobertura == com.example.data.pdf.CoverageStatus.QUEDO_DESIERTA
+            }
+            val coveredAfterRepeat = persistenceMetrics.filter {
+                it.estadoCobertura == com.example.data.pdf.CoverageStatus.CUBIERTA_TRAS_REITERACION
+            }
+            val immediate = persistenceMetrics.count {
+                it.estadoCobertura == com.example.data.pdf.CoverageStatus.COBERTURA_INMEDIATA
+            }
+            val confirmedAdjCount = persistenceMetrics.count { it.confirmadaPorResolucion }
+            sb.appendLine(
+                "\nPERSISTENCIA_Y_RESOLUCIONES_ANONIMIZADAS (sin nombres ni DNI): " +
+                    "plazas_unicas=${persistenceMetrics.size}, " +
+                    "confirmadas_en_resolucion=$confirmedAdjCount, " +
+                    "cubiertas_inmediatas=$immediate, " +
+                    "cubiertas_tras_reiteracion=${coveredAfterRepeat.size}, " +
+                    "reiteradas_sin_cubrir=${repeatedOpen.size}, " +
+                    "sin_adjudicar_en_ultima_resolucion=${desertedLatest.size}"
+            )
+            repeatedOpen.take(if (forDocument) 20 else 10).forEach { m ->
+                sb.appendLine(
+                    "- REITERADA_ABIERTA (MISMO LLOC): [${m.centroCodigo}] ${m.centroNombre} (${m.localidad}) | lloc=${m.lloc} | " +
+                        "${m.especialidadCodigo} ${m.especialidadGrupo} | veces=${m.vecesOfertada} | desde=${m.primeraFechaOferta} hasta=${m.ultimaFechaOferta}"
+                )
+            }
+            desertedLatest.take(if (forDocument) 15 else 8).forEach { m ->
+                sb.appendLine(
+                    "- DESIERTA_EN_RESOLUCION (SEGUIRA LIBRE): [${m.centroCodigo}] ${m.centroNombre} (${m.localidad}) | lloc=${m.lloc} | " +
+                        "${m.especialidadCodigo} ${m.especialidadGrupo} | oferta=${m.ultimaFechaOferta}"
+                )
+            }
+            coveredAfterRepeat.take(if (forDocument) 15 else 8).forEach { m ->
+                sb.appendLine(
+                    "- CUBIERTA_TRAS_REPETIR: [${m.centroCodigo}] ${m.centroNombre} (${m.localidad}) | lloc=${m.lloc} | " +
+                        "${m.especialidadCodigo} ${m.especialidadGrupo} | veces=${m.vecesOfertada} | desde=${m.primeraFechaOferta} hasta=${m.ultimaFechaOferta}" +
+                        if (m.confirmadaPorResolucion) " | resolucion=${m.fechaAdjudicacionResuelta}" else ""
+                )
+            }
+        }
 
         // Match specific query tokens to schools / barrios / localidades / observations
         val queryTokens = tokenizeQuery(question)

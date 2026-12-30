@@ -1,0 +1,60 @@
+name: Backfill Histórico GVA 2020-2026 (Maestros)
+
+on:
+  workflow_dispatch:
+    inputs:
+      discover_stepv:
+        description: 'Buscar también enlaces adicionales de Maestros en el archivo de STEPV'
+        required: false
+        default: true
+        type: boolean
+      gemini_model:
+        description: 'Modelo Gemini opcional (si existe secret GEMINI_API_KEY)'
+        required: false
+        default: 'gemini-3.5-flash-lite'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  backfill-gva-history:
+    name: Descargar, analizar e importar histórico GVA 2020-2026
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar código del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias (firebase-admin y pdfminer.six)
+        run: |
+          python3 -m pip install --quiet --upgrade pip
+          python3 -m pip install --quiet firebase-admin pdfminer.six
+
+      - name: Ejecutar backfill histórico de Maestros (sin lis_sec)
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          FIREBASE_TARGET_UID: ${{ secrets.FIREBASE_TARGET_UID }}
+          FIRESTORE_DATABASE_ID: ${{ vars.FIRESTORE_DATABASE_ID || 'ai-studio-android-7a682c60-c9bc-4a06-9529-50549b6416c9' }}
+          FIRESTORE_TARGET_COLLECTION: ${{ vars.FIRESTORE_TARGET_COLLECTION || 'convocatorias_publicas' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ inputs.gemini_model }}
+          DISCOVER_STEPV: ${{ inputs.discover_stepv }}
+          BACKFILL_REPORT_PATH: gva_backfill_report.json
+        run: python3 .github/scripts/backfill_gva_history.py
+
+      - name: Subir informe de auditoría (éxitos, duplicados, excluidos y errores)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gva-backfill-report
+          path: gva_backfill_report.json
+          retention-days: 30

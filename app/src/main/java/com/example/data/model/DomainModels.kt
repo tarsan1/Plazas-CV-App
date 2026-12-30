@@ -155,6 +155,7 @@ data class AppPreferences(
     val wifiOnly: Boolean = false,
     val notifiedSpecialties: Set<String> = SpecialtyGroup.entries.map { it.name }.toSet(),
     val silentMode: Boolean = false,
+    val notifyOnNewDocument: Boolean = true,
     val notifyOnErrors: Boolean = false,
     val notifyOnUpdatedVersion: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,

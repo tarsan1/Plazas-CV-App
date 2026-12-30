@@ -40,7 +40,8 @@ data class ExtractedPlaza(
     val pdfPage: Int,
     val pdfRowNumber: Int,
     val fechaAdjudicacion: String,
-    val dedupKey: String
+    val dedupKey: String,
+    val situacionPlaza: String = "OFERTADA"
 ) {
     fun itineranteJson(): String {
         if (itineranteCentros.isEmpty()) return "[]"
@@ -78,6 +79,22 @@ sealed class PdfExtractionResult {
         val isImageOnlyOrNoText: Boolean = false,
         val isEncrypted: Boolean = false
     ) : PdfExtractionResult()
+}
+
+sealed class PdfTrimResult {
+    data class Success(
+        val file: File,
+        val savedPageCount: Int,
+        val totalSourcePages: Int,
+        val matchedPages: List<Int>
+    ) : PdfTrimResult()
+
+    data class NoMatchingPages(
+        val totalSourcePages: Int,
+        val reason: String = "El documento no contiene hojas con plazas de las 4 especialidades (120, 121, 128, 153)."
+    ) : PdfTrimResult()
+
+    data class Error(val message: String) : PdfTrimResult()
 }
 
 private data class GlyphChunk(
@@ -123,6 +140,128 @@ class GvaPdfExtractor(private val context: Context? = null) {
         }
         val sha = sha256(bytes)
         return extractFromStream(bytes.inputStream(), equivalences, sha)
+    }
+
+    /**
+     * Scans [sourceFile] and writes ONLY the pages containing at least one of the 4 allowed
+     * Maestros specialties (120, 121, 128, 153) to [targetFile].
+     * Never writes the full original PDF if no target specialty pages are found.
+     */
+    fun extractTargetSpecialtyPages(
+        sourceFile: File,
+        targetFile: File,
+        hintPages: Collection<Int> = emptySet(),
+        equivalences: List<EspecialidadEquivalenciaEntity> = com.example.data.db.SpecialtyDefaults.initialEquivalences()
+    ): PdfTrimResult {
+        ensurePdfBoxInitialized(context)
+        if (!sourceFile.exists() || sourceFile.length() == 0L) {
+            return PdfTrimResult.Error("El archivo PDF descargado está vacío.")
+        }
+
+        val allowed = com.example.data.db.SpecialtyDefaults.ALLOWED_CODES
+        val parserPages = linkedSetOf<Int>()
+        val extracted = extractFromFile(sourceFile, equivalences)
+        if (extracted is PdfExtractionResult.Success) {
+            extracted.targetPlazas
+                .filter { it.especialidadCodigo in allowed && it.pdfPage >= 1 }
+                .forEach { parserPages.add(it.pdfPage) }
+        }
+
+        return try {
+            PDDocument.load(sourceFile).use { doc ->
+                if (doc.isEncrypted) {
+                    return PdfTrimResult.Error("El PDF está protegido con contraseña.")
+                }
+                val totalPages = doc.numberOfPages
+                if (totalPages <= 0) {
+                    return PdfTrimResult.Error("El PDF no contiene páginas.")
+                }
+
+                val matchedPages = linkedSetOf<Int>().apply {
+                    addAll(parserPages.filter { it in 1..totalPages })
+                    hintPages.filter { it in 1..totalPages }.forEach { add(it) }
+                }
+
+                val stripper = PDFTextStripper().apply { sortByPosition = true }
+                var activeHeaderSpec = ""
+                for (pageNum in 1..totalPages) {
+                    stripper.startPage = pageNum
+                    stripper.endPage = pageNum
+                    val pageText = try {
+                        stripper.getText(doc)
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    if (pageText.isBlank()) continue
+
+                    var pageHasTarget = false
+                    var sawNewHeaderThisPage = false
+                    for (rawLine in pageText.lineSequence()) {
+                        val line = rawLine.trim()
+                        if (line.isEmpty()) continue
+
+                        val headerMatch = TRIM_SPEC_HEADER_REGEX.find(line)
+                        if (headerMatch != null) {
+                            sawNewHeaderThisPage = true
+                            activeHeaderSpec = headerMatch.groupValues[1].trim().uppercase(Locale.ROOT)
+                            if (activeHeaderSpec in allowed) {
+                                pageHasTarget = true
+                            }
+                            continue
+                        }
+
+                        if (!sawNewHeaderThisPage && activeHeaderSpec in allowed &&
+                            TRIM_ROW_CONTINUATION_REGEX.containsMatchIn(line)
+                        ) {
+                            pageHasTarget = true
+                        }
+
+                        if (TRIM_INLINE_SPEC_REGEX.containsMatchIn(line)) {
+                            pageHasTarget = true
+                        }
+                    }
+
+                    if (pageHasTarget) {
+                        matchedPages.add(pageNum)
+                    }
+                }
+
+                val sortedPages = matchedPages.filter { it in 1..totalPages }.distinct().sorted()
+                if (sortedPages.isEmpty()) {
+                    targetFile.delete()
+                    return PdfTrimResult.NoMatchingPages(totalSourcePages = totalPages)
+                }
+
+                val tmpOut = File(
+                    targetFile.parentFile ?: sourceFile.parentFile,
+                    ".trim_tmp_${System.nanoTime()}.pdf"
+                )
+                try {
+                    val savedCount = saveTrimmedPdf(sourceFile, tmpOut, sortedPages)
+                    if (savedCount <= 0 || !tmpOut.exists() || tmpOut.length() == 0L) {
+                        tmpOut.delete()
+                        return PdfTrimResult.Error("No se pudo generar el PDF recortado.")
+                    }
+                    targetFile.parentFile?.mkdirs()
+                    if (targetFile.exists()) targetFile.delete()
+                    if (!tmpOut.renameTo(targetFile)) {
+                        tmpOut.copyTo(targetFile, overwrite = true)
+                        tmpOut.delete()
+                    }
+                    PdfTrimResult.Success(
+                        file = targetFile,
+                        savedPageCount = savedCount,
+                        totalSourcePages = totalPages,
+                        matchedPages = sortedPages
+                    )
+                } catch (e: Exception) {
+                    tmpOut.delete()
+                    PdfTrimResult.Error("Error recortando el PDF: ${e.message ?: "error desconocido"}")
+                }
+            }
+        } catch (e: Exception) {
+            PdfTrimResult.Error("No se pudo leer el PDF para recortarlo: ${e.message ?: "error"}")
+        }
     }
 
     fun extractFromStream(
@@ -760,6 +899,15 @@ class GvaPdfExtractor(private val context: Context? = null) {
         private val PAGE_FOOTER_REGEX = Regex("""^P[àa]g\.?\s+\d+\s+de\s+\d+$""", RegexOption.IGNORE_CASE)
         private val ITINERANTE_SUBROW_REGEX = Regex("""^(\d{8})\s*:\s*(.+)$""")
         private val HORAS_SUBROW_REGEX = Regex("""(\d+[.,]\d+\s*hores)""", RegexOption.IGNORE_CASE)
+        private val TRIM_SPEC_HEADER_REGEX = Regex(
+            """ESPECIALIDAD\s*/\s*ESPECIALITAT\s*:\s*([0-9A-Z]{2,5})\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val TRIM_INLINE_SPEC_REGEX = Regex(
+            """(?<!\d)(120|121|128|153)\s*(?:/|-)\s*[A-ZÁÉÍÓÚÀÈÒÜÑÇ]{3,}""",
+            RegexOption.IGNORE_CASE
+        )
+        private val TRIM_ROW_CONTINUATION_REGEX = Regex("""^\d{1,5}\s+.*\b\d{6}\b""")
 
         @Volatile
         private var pdfBoxInitialized = false

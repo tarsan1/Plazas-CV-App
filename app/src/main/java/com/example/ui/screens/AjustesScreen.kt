@@ -16,37 +16,28 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Logout
-import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CloudUpload
-import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.SystemUpdate
-import androidx.compose.material.icons.outlined.WarningAmber
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,10 +49,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
+import com.example.data.cloud.CloudLiveStatus
 import com.example.data.cloud.CloudSyncUiState
 import com.example.data.cloud.ConvocatoriaCloudDoc
+import com.example.data.cloud.HistoricalBatchUiState
 import com.example.data.db.EspecialidadEquivalenciaEntity
-import com.example.data.db.FestivoEntity
 import com.example.data.holidays.MadridTime
 import com.example.data.model.AppPreferences
 import com.example.data.model.SpecialtyGroup
@@ -69,11 +61,11 @@ import com.example.data.model.ThemeMode
 import com.example.data.update.UpdateUiState
 import com.example.ui.MainUiState
 import com.example.ui.auth.GoogleSignInButton
-import com.example.ui.theme.BadgeError
-import com.example.ui.theme.BadgeVacante
-import com.example.ui.theme.BadgeWarning
-import com.example.ui.theme.BadgeWarningBg
-import java.util.Calendar
+import com.example.ui.components.appCardBorder
+import com.example.ui.components.appCardColors
+import com.example.ui.components.appCardElevation
+import com.example.ui.theme.errorAccentColor
+import com.example.ui.theme.vacanteColor
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -81,19 +73,19 @@ fun AjustesScreen(
     state: MainUiState,
     onUpdatePrefs: ((AppPreferences) -> AppPreferences) -> Unit,
     onToggleEspecialidad: (EspecialidadEquivalenciaEntity, Boolean) -> Unit,
-    onAddHoliday: (String, String) -> Unit,
-    onToggleHoliday: (FestivoEntity, Boolean) -> Unit,
-    onDeleteHoliday: (String) -> Unit,
     onTestNotification: () -> Unit,
     onExportCsv: () -> Unit,
     onExportBackup: () -> Unit,
     onPickRestoreBackup: () -> Unit,
     onSyncGeo: () -> Unit = {},
-    onClearLocalStorage: () -> Unit = {},
     onCheckUpdate: (String) -> Unit = {},
     cloudUserEmail: String? = null,
     cloudState: CloudSyncUiState<List<ConvocatoriaCloudDoc>>? = null,
     isCloudSyncing: Boolean = false,
+    historicalImportState: HistoricalBatchUiState = HistoricalBatchUiState(),
+    onStartHistoricalImport: () -> Unit = {},
+    onStopHistoricalImport: () -> Unit = {},
+    onRetryHistoricalFailed: () -> Unit = {},
     onUploadToFirestore: () -> Unit = {},
     onRestoreFromFirestore: () -> Unit = {},
     onSignOutGoogle: () -> Unit = {},
@@ -102,7 +94,6 @@ fun AjustesScreen(
     modifier: Modifier = Modifier
 ) {
     val p = state.preferences
-    var showAddHolidayDialog by remember { mutableStateOf(false) }
     var updateSourceDraft by remember(p.updateSourceUrl) { mutableStateOf(p.updateSourceUrl) }
 
     LazyColumn(
@@ -110,49 +101,18 @@ fun AjustesScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Monitoring schedule (external GitHub Actions only)
+        // 1. Google account & live Firestore database (required to load data)
         item {
-            SettingsCard("Monitorización externa (0 datos en el móvil)") {
+            SettingsCard("Cuenta de Google y base de datos") {
                 Text(
-                    "La comprobación automática cada 30 minutos (lunes y miércoles, hora Europe/Madrid) se ejecuta únicamente fuera de tu teléfono, en los servidores gratuitos de GitHub Actions. Tu móvil nunca usa datos móviles ni Wi-Fi para comprobar periódicamente si ha salido el documento.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    "Cuando el documento sale publicado ese día, GitHub Actions deja de consultar la GVA hasta el próximo lunes o miércoles. Para recibir aviso push instantáneo desde GitHub sin que la app sondee, añade el secreto gratuito NTFY_TOPIC en tu repositorio.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-                ToggleRow(
-                    title = "Solo mediante Wi-Fi (descargas manuales)",
-                    subtitle = "Evita consumir datos móviles al pulsar «Comprobar ahora».",
-                    checked = p.wifiOnly,
-                    onCheckedChange = { v -> onUpdatePrefs { it.copy(wifiOnly = v) } }
-                )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-                ToggleRow(
-                    title = "Leer estado desde GitHub al comprobar",
-                    subtitle = "Al pulsar «Comprobar ahora» consulta primero el listado ligero en GitHub antes de acceder a la web de la GVA.",
-                    checked = p.useServerFeed,
-                    onCheckedChange = { v -> onUpdatePrefs { it.copy(useServerFeed = v) } }
-                )
-            }
-        }
-
-        // 1b. Firestore Cloud Database (Free Spark Plan) & Local trimmed PDFs
-        item {
-            SettingsCard("Base de datos en Firebase Firestore (Plan gratuito)") {
-                Text(
-                    "Los datos semanales se guardan únicamente con las 4 especialidades (120, 121, 128 y 153/156) y se respaldan en tu base de datos Firebase Firestore (plan Spark gratuito). Conecta tu cuenta de Google para sincronizar tus convocatorias en la nube:",
+                    "Inicia sesión con tu cuenta de Google para cargar todo el histórico de convocatorias y plazas (solo 120, 121, 128 y 153) directamente desde Firebase Firestore en memoria RAM, sin guardarlas en el teléfono.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 if (cloudUserEmail == null) {
                     GoogleSignInButton(
-                        label = "Iniciar sesión con Google (opcional)",
+                        label = "Iniciar sesión con Google",
                         onAuthSuccess = onCloudAuthSuccess,
                         onAuthError = onCloudAuthError
                     )
@@ -173,7 +133,7 @@ fun AjustesScreen(
                                 Icon(
                                     Icons.Outlined.CloudDone,
                                     contentDescription = null,
-                                    tint = BadgeVacante,
+                                    tint = vacanteColor(),
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Text(
@@ -182,29 +142,53 @@ fun AjustesScreen(
                                     fontWeight = FontWeight.SemiBold
                                 )
                             }
-                            when (cloudState) {
-                                is CloudSyncUiState.Loading, null -> {
+                            when (val live = state.cloudLiveStatus) {
+                                is CloudLiveStatus.Loading -> {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                        Text(
+                                            "Descargando el histórico en memoria RAM…",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                is CloudLiveStatus.Error -> {
                                     Text(
-                                        "Consultando convocatorias guardadas en Firestore…",
+                                        live.message,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = errorAccentColor()
                                     )
                                 }
+                                is CloudLiveStatus.Loaded -> {
+                                    Text(
+                                        "Cargadas en memoria: ${live.convocatoriasCount} convocatorias (${live.plazasCount} plazas de las 4 especialidades)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                is CloudLiveStatus.SignedOut -> Unit
+                            }
+                            when (cloudState) {
                                 is CloudSyncUiState.Error -> {
                                     Text(
                                         cloudState.message,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = BadgeError
+                                        color = errorAccentColor()
                                     )
                                 }
                                 is CloudSyncUiState.Success -> {
                                     val totalCloudPlazas = cloudState.data.sumOf { it.matchingRowsExtracted }
                                     Text(
-                                        "Guardadas en tu Firestore: ${cloudState.data.size} convocatorias ($totalCloudPlazas plazas de las 4 especialidades)",
+                                        "Guardadas en tu Firestore: ${cloudState.data.size} convocatorias ($totalCloudPlazas plazas)",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+                                is CloudSyncUiState.Loading, null -> Unit
                             }
                         }
                     }
@@ -269,66 +253,37 @@ fun AjustesScreen(
             }
         }
 
-        // 1c. Local trimmed PDFs & GitHub archive
+        // 1b. Historical 2020-2026 AI PDF importer (146 official Maestros URLs)
         item {
-            SettingsCard("PDFs recortados y espacio en el móvil") {
-                val usage = state.storageUsage
-                Text(
-                    "Al procesar un PDF, se descartan todas las hojas de otras especialidades y solo se conserva un PDF ligero con las hojas donde salen tus 4 especialidades (120, 121, 128, 153/156).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Text(
-                            "Espacio ocupado ahora en este móvil",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            "${usage.localPdfCount} PDFs recortados (${formatBytesLabel(usage.localPdfBytes)}) · Caché mapa y temporales (${formatBytesLabel(usage.mapCacheBytes + usage.tempCacheBytes)})",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(6.dp))
-                ToggleRow(
-                    title = "Conservar solo el último PDF recortado",
-                    subtitle = "Actívalo si prefieres borrar automáticamente los PDFs de semanas anteriores y quedarte únicamente con sus datos en la base de datos.",
-                    checked = p.keepOnlyLatestLocalPdf,
-                    onCheckedChange = { v -> onUpdatePrefs { it.copy(keepOnlyLatestLocalPdf = v) } }
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = onClearLocalStorage,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("clear_local_storage_button")
-                ) {
-                    Icon(Icons.Outlined.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Vaciar PDFs locales y caché del móvil")
-                }
-            }
+            HistoricalImportCard(
+                state = historicalImportState,
+                isSignedIn = cloudUserEmail != null,
+                onStartImport = onStartHistoricalImport,
+                onStopImport = onStopHistoricalImport,
+                onRetryFailed = onRetryHistoricalFailed
+            )
         }
 
         // 2. Notifications
         item {
             SettingsCard("Notificaciones") {
-                Text("Avisar para estas especialidades", style = MaterialTheme.typography.titleSmall)
+                ToggleRow(
+                    title = "Avisar de nuevos documentos con plazas",
+                    subtitle = "Desactívalo si no quieres recibir notificaciones cuando se publique un nuevo listado.",
+                    checked = p.notifyOnNewDocument,
+                    onCheckedChange = { v -> onUpdatePrefs { it.copy(notifyOnNewDocument = v) } },
+                    switchModifier = Modifier.testTag("toggle_notify_new_document")
+                )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                Text(
+                    "Avisar para estas especialidades",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (p.notifyOnNewDocument) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SpecialtyGroup.entries.forEach { g ->
                         FilterChip(
+                            enabled = p.notifyOnNewDocument,
                             selected = g.name in p.notifiedSpecialties,
                             onClick = {
                                 onUpdatePrefs { cur ->
@@ -344,12 +299,14 @@ fun AjustesScreen(
                     title = "Avisar de versiones actualizadas",
                     subtitle = "Notifica si el PDF del mismo día cambia de contenido.",
                     checked = p.notifyOnUpdatedVersion,
+                    enabled = p.notifyOnNewDocument,
                     onCheckedChange = { v -> onUpdatePrefs { it.copy(notifyOnUpdatedVersion = v) } }
                 )
                 ToggleRow(
                     title = "Avisos silenciosos",
                     subtitle = "Sin sonido ni vibración.",
                     checked = p.silentMode,
+                    enabled = p.notifyOnNewDocument,
                     onCheckedChange = { v -> onUpdatePrefs { it.copy(silentMode = v) } }
                 )
                 Spacer(modifier = Modifier.height(8.dp))
@@ -393,7 +350,7 @@ fun AjustesScreen(
         item {
             SettingsCard("Especialidades activas (Maestros)") {
                 Text(
-                    "Esta app filtra exclusivamente las especialidades oficiales de Maestros: 120 (Infantil), 121 (Inglés), 128 (Primaria), 153 (FPA - Maestros) y 156 (FPA Comunicación - Inglés). El resto de códigos quedan excluidos.",
+                    "Esta app filtra exclusivamente las 4 especialidades oficiales de Maestros: 120 (Infantil), 121 (Inglés), 128 (Primaria) y 153 (FPA - Maestros). El resto de códigos quedan excluidos.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -419,60 +376,7 @@ fun AjustesScreen(
             }
         }
 
-        // 5. Official Holidays 2026-2027
-        item {
-            SettingsCard("Festivos nacionales y CV (${state.festivos.size})") {
-                if (state.windowStatus.isCalendarOutdated) {
-                    Surface(shape = MaterialTheme.shapes.small, color = BadgeWarningBg, modifier = Modifier.fillMaxWidth()) {
-                        Row(modifier = Modifier.padding(10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = BadgeWarning)
-                            Text("Calendario oficial cargado hasta ${state.updatedThroughYear}. Añade los festivos nuevos manualmente.", style = MaterialTheme.typography.bodySmall, color = BadgeWarning)
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                }
-                Text(
-                    "Cargados 2026 (Decreto 100/2025 DOGV) y 2027 (Decreto 42/2026 DOGV núm. 10329). Sin festivos locales municipales ni años inventados.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = { showAddHolidayDialog = true },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                ) {
-                    Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Añadir festivo manual")
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                state.festivos.forEach { f ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("${MadridTime.formatDisplayDate(f.fecha)} · ${f.nombre}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
-                            Text(f.ambito, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (f.ambito == "MANUAL") {
-                            IconButton(onClick = { onDeleteHoliday(f.fecha) }) {
-                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Eliminar festivo")
-                            }
-                        } else {
-                            Switch(checked = f.enabled, onCheckedChange = { onToggleHoliday(f, it) })
-                        }
-                    }
-                }
-            }
-        }
-
-        // 6. Backup & Exports
+        // 5. Backup & Exports
         item {
             SettingsCard("Copias de seguridad y exportación") {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -625,11 +529,11 @@ fun AjustesScreen(
                 when (val u = state.updateState) {
                     is UpdateUiState.UpToDate -> {
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(u.message, style = MaterialTheme.typography.bodySmall, color = BadgeVacante)
+                        Text(u.message, style = MaterialTheme.typography.bodySmall, color = vacanteColor())
                     }
                     is UpdateUiState.Error -> {
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(u.message, style = MaterialTheme.typography.bodySmall, color = BadgeError)
+                        Text(u.message, style = MaterialTheme.typography.bodySmall, color = errorAccentColor())
                     }
                     is UpdateUiState.Available -> {
                         Spacer(modifier = Modifier.height(6.dp))
@@ -654,7 +558,7 @@ fun AjustesScreen(
         item {
             SettingsCard("Privacidad, coste cero y licencias") {
                 Text(
-                    "100% gratuita: sin publicidad ni suscripciones. Puedes usar toda la app sin registro; si activas la copia en Firebase Firestore (plan gratuito Spark), solo inicia sesión con Google para proteger tu biblioteca privada. De los PDFs solo se guardan las hojas con plazas de tus 4 especialidades.",
+                    "100% gratuita: sin publicidad ni suscripciones. Todas las convocatorias y plazas se leen en directo desde Firebase Firestore en memoria RAM (sin guardar copia local en el teléfono) protegidas por tu cuenta de Google.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -667,49 +571,6 @@ fun AjustesScreen(
             }
         }
     }
-
-    if (showAddHolidayDialog) {
-        var dateInput by remember { mutableStateOf("2028-01-01") }
-        var nameInput by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { showAddHolidayDialog = false },
-            title = { Text("Añadir festivo manual") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = dateInput,
-                        onValueChange = { dateInput = it },
-                        label = { Text("Fecha (AAAA-MM-DD o DD/MM/AAAA)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = nameInput,
-                        onValueChange = { nameInput = it },
-                        label = { Text("Nombre del festivo") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val iso = MadridTime.parseSpanishDateToIso(dateInput)
-                        if (iso != null) {
-                            onAddHoliday(iso, nameInput)
-                            showAddHolidayDialog = false
-                        }
-                    }
-                ) {
-                    Text("Guardar")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showAddHolidayDialog = false }) { Text("Cancelar") }
-            }
-        )
-    }
 }
 
 @Composable
@@ -719,8 +580,9 @@ private fun SettingsCard(
 ) {
     Card(
         shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        colors = appCardColors(),
+        border = appCardBorder(),
+        elevation = appCardElevation(),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -736,7 +598,9 @@ private fun ToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true,
+    switchModifier: Modifier = Modifier
 ) {
     Row(
         modifier = Modifier
@@ -746,20 +610,24 @@ private fun ToggleRow(
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
         Spacer(modifier = Modifier.width(8.dp))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
-    }
-}
-
-private fun formatBytesLabel(bytes: Long): String {
-    if (bytes <= 0L) return "0 KB"
-    val kb = bytes / 1024.0
-    return if (kb < 1024.0) {
-        String.format(java.util.Locale.forLanguageTag("es-ES"), "%.0f KB", kb)
-    } else {
-        String.format(java.util.Locale.forLanguageTag("es-ES"), "%.1f MB", kb / 1024.0)
+        Switch(
+            checked = checked,
+            enabled = enabled,
+            onCheckedChange = onCheckedChange,
+            modifier = switchModifier
+        )
     }
 }

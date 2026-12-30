@@ -286,3 +286,40 @@ test("Schema, Ghost fields, @DocumentId id trap, orphan chunks, oversized arrays
     })
   );
 });
+
+test("Owner can store optional historical Maestros metadata and AI analysis fields", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const convRef = aliceDb
+    .collection("users")
+    .doc(ALICE_UID)
+    .collection("convocatorias")
+    .doc("conv_hist_1234567890abcdef");
+  const now = new Date(Date.now() - 2000);
+  await assertSucceeds(
+    convRef.set({
+      ...validConvPayload(ALICE_UID, now),
+      nombreArchivo: "240913_pue_def.pdf",
+      tipoProcedimiento: "DIFICIL_COBERTURA",
+      tipoDocumento: "PUESTOS_DEFINITIVOS",
+      caracter: "DEFINITIVO",
+      cuerpoDocente: "CUERPO DE MAESTROS",
+      fechaPublicacion: "2024-09-13",
+      esDificilCobertura: true,
+      aiAnalyzed: true,
+      aiSummary: "Listado definitivo de difícil cobertura del Cuerpo de Maestros.",
+      notaValidacion: "Verificado por IA sin incidencias.",
+      duplicadoDe: "",
+    })
+  );
+  await assertFails(
+    aliceDb
+      .collection("users")
+      .doc(ALICE_UID)
+      .collection("convocatorias")
+      .doc("conv_hist_bad_type")
+      .set({
+        ...validConvPayload(ALICE_UID, now),
+        aiAnalyzed: "yes",
+      })
+  );
+});

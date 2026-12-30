@@ -69,6 +69,17 @@ service cloud.firestore {
              (!('activeVersion' in data) || data.activeVersion is bool) &&
              (!('etag' in data) || (data.etag is string && data.etag.size() <= 256)) &&
              (!('lastModifiedHeader' in data) || (data.lastModifiedHeader is string && data.lastModifiedHeader.size() <= 128)) &&
+             (!('nombreArchivo' in data) || (data.nombreArchivo is string && data.nombreArchivo.size() <= 200)) &&
+             (!('tipoProcedimiento' in data) || (data.tipoProcedimiento is string && data.tipoProcedimiento.size() <= 64)) &&
+             (!('tipoDocumento' in data) || (data.tipoDocumento is string && data.tipoDocumento.size() <= 64)) &&
+             (!('caracter' in data) || (data.caracter is string && data.caracter.size() <= 32)) &&
+             (!('cuerpoDocente' in data) || (data.cuerpoDocente is string && data.cuerpoDocente.size() <= 128)) &&
+             (!('fechaPublicacion' in data) || (data.fechaPublicacion is string && data.fechaPublicacion.size() <= 64)) &&
+             (!('esDificilCobertura' in data) || data.esDificilCobertura is bool) &&
+             (!('aiAnalyzed' in data) || data.aiAnalyzed is bool) &&
+             (!('aiSummary' in data) || (data.aiSummary is string && data.aiSummary.size() <= 600)) &&
+             (!('notaValidacion' in data) || (data.notaValidacion is string && data.notaValidacion.size() <= 400)) &&
+             (!('duplicadoDe' in data) || (data.duplicadoDe is string && data.duplicadoDe.size() <= 128)) &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
@@ -127,6 +138,17 @@ service cloud.firestore {
                          'chunkCount',
                          'etag',
                          'lastModifiedHeader',
+                         'nombreArchivo',
+                         'tipoProcedimiento',
+                         'tipoDocumento',
+                         'caracter',
+                         'cuerpoDocente',
+                         'fechaPublicacion',
+                         'esDificilCobertura',
+                         'aiAnalyzed',
+                         'aiSummary',
+                         'notaValidacion',
+                         'duplicadoDe',
                          'createdAt',
                          'updatedAt'
                        ]) &&
@@ -143,6 +165,16 @@ service cloud.firestore {
                          'activeVersion',
                          'matchingRowsExtracted',
                          'totalRowsInPdf',
+                         'aiAnalyzed',
+                         'aiSummary',
+                         'notaValidacion',
+                         'tipoProcedimiento',
+                         'tipoDocumento',
+                         'caracter',
+                         'cuerpoDocente',
+                         'fechaPublicacion',
+                         'esDificilCobertura',
+                         'duplicadoDe',
                          'updatedAt'
                        ]);
 

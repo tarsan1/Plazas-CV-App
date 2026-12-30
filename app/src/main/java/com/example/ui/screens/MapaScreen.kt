@@ -34,11 +34,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Directions
-import androidx.compose.material.icons.outlined.EditLocationAlt
 import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Layers
-import androidx.compose.material.icons.outlined.LocationOff
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Notes
@@ -99,8 +97,11 @@ import com.example.data.model.PlazaTypes
 import com.example.data.model.SpecialtyGroup
 import com.example.ui.MainUiState
 import com.example.ui.components.StatusPill
-import com.example.ui.theme.BadgeSustitucion
-import com.example.ui.theme.BadgeVacante
+import com.example.ui.components.appCardBorder
+import com.example.ui.components.appCardColors
+import com.example.ui.theme.indeterminadaColor
+import com.example.ui.theme.sustitucionColor
+import com.example.ui.theme.vacanteColor
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.tileprovider.tilesource.XYTileSource
@@ -260,7 +261,6 @@ internal val IGN_PNOA_SOURCE: OnlineTileSourceBase = createIgnWmtsTileSource(
 fun MapaScreen(
     state: MainUiState,
     onSyncGeo: () -> Unit,
-    onSelectCentro: (CentroEntity?) -> Unit,
     onOpenColegioHistory: (String) -> Unit,
     onConsumeMapFocus: () -> Unit,
     modifier: Modifier = Modifier
@@ -268,7 +268,6 @@ fun MapaScreen(
     var mapFilter by remember { mutableStateOf(MapFilterState()) }
     var baseLayer by remember { mutableStateOf(MapBaseLayer.ESRI_STREET) }
     var showBarriosOverlay by remember { mutableStateOf(true) }
-    var showPendingList by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
     var showLayersSheet by remember { mutableStateOf(false) }
     var selectedPinCodigo by remember { mutableStateOf<String?>(null) }
@@ -398,9 +397,6 @@ fun MapaScreen(
         selectedPinCodigo?.let { code -> clusters.firstOrNull { it.centro.codigo == code } }
     }
 
-    val pending = remember(state.centros) {
-        state.centros.filter { it.latitud == null || it.longitud == null }
-    }
     val geolocatedTotal = remember(state.centros) {
         state.centros.count { it.latitud != null && it.longitud != null }
     }
@@ -430,7 +426,6 @@ fun MapaScreen(
         val target = state.focusCentroOnMap ?: return@LaunchedEffect
         val lat = target.latitud
         val lon = target.longitud
-        showPendingList = false
         selectedPinCodigo = target.codigo
         if (lat != null && lon != null) {
             hasFocusedFromSheet = true
@@ -447,76 +442,16 @@ fun MapaScreen(
         }
     }
 
-    BackHandler(enabled = showFilterSheet || showLayersSheet || showPendingList || selectedPinCodigo != null) {
+    BackHandler(enabled = showFilterSheet || showLayersSheet || selectedPinCodigo != null) {
         when {
             showFilterSheet -> showFilterSheet = false
             showLayersSheet -> showLayersSheet = false
             selectedPinCodigo != null -> selectedPinCodigo = null
-            showPendingList -> showPendingList = false
         }
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        if (showPendingList) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Spacer(modifier = Modifier.height(126.dp))
-                if (pending.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(24.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = "Todos los colegios tienen coordenadas asignadas.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        items(pending, key = { it.codigo }) { c ->
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onSelectCentro(c) }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Outlined.EditLocationAlt,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            c.nombre.ifBlank { c.codigo },
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                        Text(
-                                            "${c.codigo} · ${c.localidad} (${c.provincia})",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    StatusPill(label = "Ubicar", color = MaterialTheme.colorScheme.primary)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
+        run {
             val density = context.resources.displayMetrics.density
             AndroidView(
                 factory = { mapView },
@@ -745,7 +680,6 @@ fun MapaScreen(
                             icon = Icons.Outlined.LocationOn,
                             selected = city in mapFilter.cities,
                             onClick = {
-                                showPendingList = false
                                 mapView.controller.animateTo(
                                     GeoPoint(city.lat, city.lon),
                                     city.defaultZoom,
@@ -763,21 +697,9 @@ fun MapaScreen(
                         icon = Icons.Outlined.Public,
                         selected = false,
                         onClick = {
-                            showPendingList = false
                             mapView.controller.animateTo(VALENCIA_CENTER, CV_OVERVIEW_ZOOM, 450L)
                         }
                     )
-                }
-
-                if (pending.isNotEmpty()) {
-                    item {
-                        MapFloatingChip(
-                            label = "Pend. (${pending.size})",
-                            icon = Icons.Outlined.LocationOff,
-                            selected = showPendingList,
-                            onClick = { showPendingList = !showPendingList }
-                        )
-                    }
                 }
             }
 
@@ -810,7 +732,7 @@ fun MapaScreen(
         }
 
         // Upper-right circular Layers button (Google Maps style)
-        if (!showPendingList) {
+        run {
             Surface(
                 onClick = { showLayersSheet = true },
                 shape = CircleShape,
@@ -834,7 +756,7 @@ fun MapaScreen(
         }
 
         // Lower-right circular Recenter + rounded-square primary teal Sync buttons (Google Maps style)
-        if (!showPendingList && selectedCluster == null) {
+        if (selectedCluster == null) {
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -893,7 +815,7 @@ fun MapaScreen(
         }
 
         // Bottom Summary Sheet or Selected School Preview Card
-        if (!showPendingList) {
+        run {
             if (selectedCluster != null) {
                 MapSchoolPreviewCard(
                     cluster = selectedCluster,
@@ -973,9 +895,9 @@ fun MapaScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.padding(bottom = 2.dp)
                         ) {
-                            LegendSwatch(color = BadgeVacante, label = "Vacante")
-                            LegendSwatch(color = BadgeSustitucion, label = "Sust. det.")
-                            LegendSwatch(color = COLOR_PLUM_COMPOSE, label = "Sust. indet.")
+                            LegendSwatch(color = vacanteColor(), label = "Vacante")
+                            LegendSwatch(color = sustitucionColor(), label = "Sust. det.")
+                            LegendSwatch(color = indeterminadaColor(), label = "Sust. indet.")
                         }
                     }
                 }
@@ -994,7 +916,6 @@ fun MapaScreen(
             onReset = { mapFilter = MapFilterState(query = mapFilter.query) },
             onApply = {
                 showFilterSheet = false
-                showPendingList = false
                 when {
                     mapFilter.barrios.isNotEmpty() -> {
                         mapView.controller.animateTo(VALENCIA_CENTER, VALENCIA_DEFAULT_ZOOM, 450L)
@@ -1140,7 +1061,8 @@ private fun MapSchoolPreviewCard(
 
     Card(
         shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        colors = appCardColors(),
+        border = appCardBorder(),
         elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
         modifier = modifier.fillMaxWidth()
     ) {
@@ -1194,9 +1116,9 @@ private fun MapSchoolPreviewCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 StatusPill(label = "${cluster.total} plaza(s)", color = MaterialTheme.colorScheme.primary)
-                if (cluster.vacantes > 0) StatusPill(label = "${cluster.vacantes} vac.", color = BadgeVacante)
-                if (cluster.sustDet > 0) StatusPill(label = "${cluster.sustDet} sust. det.", color = BadgeSustitucion)
-                if (cluster.sustIndet > 0) StatusPill(label = "${cluster.sustIndet} sust. indet.", color = COLOR_PLUM_COMPOSE)
+                if (cluster.vacantes > 0) StatusPill(label = "${cluster.vacantes} vac.", color = vacanteColor())
+                if (cluster.sustDet > 0) StatusPill(label = "${cluster.sustDet} sust. det.", color = sustitucionColor())
+                if (cluster.sustIndet > 0) StatusPill(label = "${cluster.sustIndet} sust. indet.", color = indeterminadaColor())
                 StatusPill(label = hoursText, color = MaterialTheme.colorScheme.tertiary)
             }
 
@@ -1733,9 +1655,9 @@ private fun MapLayersSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                LegendSwatch(color = BadgeVacante, label = "Vacante")
-                LegendSwatch(color = BadgeSustitucion, label = "Sust. determinada")
-                LegendSwatch(color = COLOR_PLUM_COMPOSE, label = "Sust. indeterminada")
+                LegendSwatch(color = vacanteColor(), label = "Vacante")
+                LegendSwatch(color = sustitucionColor(), label = "Sust. determinada")
+                LegendSwatch(color = indeterminadaColor(), label = "Sust. indeterminada")
             }
 
             OutlinedButton(

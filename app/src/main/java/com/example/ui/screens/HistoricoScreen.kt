@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -19,15 +20,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Analytics
 import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.Clear
+import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.School
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -58,9 +64,13 @@ import com.example.ui.components.EvolutionLineChart
 import com.example.ui.components.HorizontalBarRanking
 import com.example.ui.components.MetricCard
 import com.example.ui.components.StatusPill
+import com.example.ui.components.appCardBorder
+import com.example.ui.components.appCardColors
+import com.example.ui.components.appCardElevation
 import com.example.ui.components.specialtyColor
-import com.example.ui.theme.BadgeSustitucion
-import com.example.ui.theme.BadgeVacante
+import com.example.ui.theme.indeterminadaColor
+import com.example.ui.theme.sustitucionColor
+import com.example.ui.theme.vacanteColor
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -73,24 +83,27 @@ fun HistoricoScreen(
     onShareLocalPdf: (String, String) -> Unit = { _, _ -> },
     onReprocess: (Long) -> Unit,
     onSelectColegio: (String) -> Unit = {},
+    onSyncGeo: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val s = state.summary
-    val tabIndex = state.historicoInitialTab.coerceIn(0, 1)
+    val tabIndex = state.historicoInitialTab.coerceIn(0, 2)
     var pdfQuery by remember { mutableStateOf("") }
+    var centroQuery by remember { mutableStateOf("") }
+    var centroFilter by remember { mutableStateOf(0) } // 0 = Todos, 1 = Con plazas, 2 = Sin plazas
 
-    if (state.allPlazas.isEmpty() && state.convocatorias.isEmpty()) {
+    if (state.allPlazas.isEmpty() && state.convocatorias.isEmpty() && state.colegios.isEmpty() && !state.isSyncingGeo) {
         EmptyStateBox(
             icon = Icons.Outlined.Analytics,
             title = "Sin histórico todavía",
-            description = "Cuando descargues o importes convocatorias oficiales verás la evolución, rankings y el archivo completo de PDFs publicados (solo con las hojas útiles).",
+            description = "Cuando se carguen las convocatorias o el catálogo oficial de centros públicos verás la evolución, el directorio completo y los PDFs publicados.",
             modifier = modifier.fillMaxSize()
         )
         return
     }
 
-    val plazasByConv = remember(state.allPlazas) {
-        state.allPlazas.groupBy { it.plaza.convocatoriaId }
+    val plazasByConv = remember(state.allPlazas, state.adjudicatedPlazas) {
+        (state.allPlazas + state.adjudicatedPlazas).groupBy { it.plaza.convocatoriaId }
     }
 
     val filteredConvs = remember(state.convocatorias, pdfQuery) {
@@ -100,10 +113,33 @@ fun HistoricoScreen(
             listOf(
                 c.titulo,
                 c.fechaAdjudicacion,
+                c.tipoDocumento,
+                c.caracter,
                 MadridTime.formatDisplayDate(c.fechaAdjudicacion),
                 MadridTime.formatDisplayDate(c.fechaDocumento),
                 c.source,
                 "v${c.versionNumber}"
+            ).any { it.lowercase(Locale.ROOT).contains(q) }
+        }
+    }
+
+    val filteredCentros = remember(state.colegios, centroQuery, centroFilter) {
+        val q = centroQuery.trim().lowercase(Locale.ROOT)
+        state.colegios.filter { c ->
+            val matchesFilter = when (centroFilter) {
+                1 -> c.totalOfertadas > 0
+                2 -> c.totalOfertadas == 0
+                else -> true
+            }
+            if (!matchesFilter) return@filter false
+            if (q.isEmpty()) true
+            else listOfNotNull(
+                c.nombre,
+                c.codigo,
+                c.localidad,
+                c.provincia,
+                c.barrioValencia,
+                c.distritoValencia
             ).any { it.lowercase(Locale.ROOT).contains(q) }
         }
     }
@@ -117,18 +153,26 @@ fun HistoricoScreen(
             SegmentedButton(
                 selected = tabIndex == 0,
                 onClick = { onSelectTab(0) },
-                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 3),
                 modifier = Modifier.testTag("historico_tab_stats")
             ) {
-                Text("Estadísticas")
+                Text("Resumen", maxLines = 1)
             }
             SegmentedButton(
                 selected = tabIndex == 1,
                 onClick = { onSelectTab(1) },
-                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 3),
+                modifier = Modifier.testTag("historico_tab_centros")
+            ) {
+                Text("Centros", maxLines = 1)
+            }
+            SegmentedButton(
+                selected = tabIndex == 2,
+                onClick = { onSelectTab(2) },
+                shape = SegmentedButtonDefaults.itemShape(index = 2, count = 3),
                 modifier = Modifier.testTag("historico_tab_pdfs")
             ) {
-                Text("PDFs publicados (${state.convocatorias.size})")
+                Text("PDFs (${state.convocatorias.size})", maxLines = 1)
             }
         }
 
@@ -166,7 +210,7 @@ fun HistoricoScreen(
                             value = s.totalVacantes.toString(),
                             subtitle = "${s.jornadaCompletaCount} completas (23 h)",
                             icon = Icons.Outlined.CalendarToday,
-                            accent = BadgeVacante,
+                            accent = vacanteColor(),
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -179,7 +223,7 @@ fun HistoricoScreen(
                             value = s.totalSustitucionesDeterminadas.toString(),
                             subtitle = "De ${s.totalSustitucionesConfirmadas} sust. totales",
                             icon = Icons.Outlined.Analytics,
-                            accent = BadgeSustitucion,
+                            accent = sustitucionColor(),
                             modifier = Modifier.weight(1f)
                         )
                         MetricCard(
@@ -187,7 +231,7 @@ fun HistoricoScreen(
                             value = s.totalSustitucionesIndeterminadas.toString(),
                             subtitle = "${s.centrosDistintos} centros · ${s.localidadesDistintas} loc.",
                             icon = Icons.Outlined.School,
-                            accent = Color(0xFFA8325D),
+                            accent = indeterminadaColor(),
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -254,7 +298,7 @@ fun HistoricoScreen(
                         SectionCard("Top centros · sustituciones confirmadas") {
                             HorizontalBarRanking(
                                 items = s.topCentrosSustituciones.take(10),
-                                barColor = BadgeSustitucion,
+                                barColor = sustitucionColor(),
                                 secondaryLabel = "tot.",
                                 onItemClick = { if (it.key.isNotBlank()) onSelectColegio(it.key) }
                             )
@@ -267,7 +311,7 @@ fun HistoricoScreen(
                         SectionCard("Top localidades") {
                             HorizontalBarRanking(
                                 items = s.topLocalidades.take(10),
-                                barColor = BadgeVacante,
+                                barColor = vacanteColor(),
                                 secondaryLabel = "sust."
                             )
                         }
@@ -293,9 +337,214 @@ fun HistoricoScreen(
                             .fillMaxWidth()
                             .height(48.dp)
                     ) {
+                        Icon(Icons.Outlined.School, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Ver todos los centros públicos (${state.colegios.size})")
+                    }
+                }
+
+                item {
+                    OutlinedButton(
+                        onClick = { onSelectTab(2) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
                         Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("Ver todos los PDFs publicados (${state.convocatorias.size})")
+                    }
+                }
+            }
+        } else if (tabIndex == 1) {
+            val withPlazasCount = remember(state.colegios) { state.colegios.count { it.totalOfertadas > 0 } }
+            val withoutPlazasCount = (state.colegios.size - withPlazasCount).coerceAtLeast(0)
+
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                item {
+                    Card(
+                        shape = MaterialTheme.shapes.medium,
+                        colors = appCardColors(),
+                        border = appCardBorder(),
+                        elevation = appCardElevation(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Centros públicos (${state.colegios.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                IconButton(
+                                    onClick = onSyncGeo,
+                                    enabled = !state.isSyncingGeo,
+                                    modifier = Modifier.testTag("historico_sync_centros_button")
+                                ) {
+                                    if (state.isSyncingGeo) {
+                                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Outlined.Sync, contentDescription = "Actualizar centros públicos")
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "Solo centros públicos (sin concertados ni privados). $withPlazasCount con plazas ofertadas · $withoutPlazasCount sin plazas aún.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (state.isSyncingGeo && !state.geoSyncProgress.isNullOrBlank()) {
+                                Text(
+                                    text = state.geoSyncProgress.orEmpty(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    OutlinedTextField(
+                        value = centroQuery,
+                        onValueChange = { centroQuery = it },
+                        placeholder = { Text("Buscar centro, código, localidad, barrio…") },
+                        leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (centroQuery.isNotEmpty()) {
+                                IconButton(onClick = { centroQuery = "" }) {
+                                    Icon(Icons.Outlined.Clear, contentDescription = "Limpiar búsqueda")
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("historico_centros_search")
+                    )
+                }
+
+                item {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val chipColors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary
+                        )
+                        FilterChip(
+                            selected = centroFilter == 0,
+                            onClick = { centroFilter = 0 },
+                            colors = chipColors,
+                            label = { Text("Todos (${state.colegios.size})") },
+                            modifier = Modifier.height(48.dp)
+                        )
+                        FilterChip(
+                            selected = centroFilter == 1,
+                            onClick = { centroFilter = 1 },
+                            colors = chipColors,
+                            label = { Text("Con plazas ($withPlazasCount)") },
+                            modifier = Modifier.height(48.dp)
+                        )
+                        FilterChip(
+                            selected = centroFilter == 2,
+                            onClick = { centroFilter = 2 },
+                            colors = chipColors,
+                            label = { Text("Sin plazas ($withoutPlazasCount)") },
+                            modifier = Modifier.height(48.dp)
+                        )
+                    }
+                }
+
+                if (filteredCentros.isEmpty()) {
+                    item {
+                        EmptyStateBox(
+                            icon = Icons.Outlined.School,
+                            title = if (state.isSyncingGeo) "Cargando centros públicos…" else "Sin centros que coincidan",
+                            description = if (state.isSyncingGeo) {
+                                "Descargando el catálogo oficial de centros públicos de la Comunitat Valenciana."
+                            } else {
+                                "Prueba con otro filtro o actualiza el catálogo con el botón superior."
+                            }
+                        )
+                    }
+                } else {
+                    items(filteredCentros, key = { it.codigo }) { c ->
+                        Card(
+                            shape = MaterialTheme.shapes.medium,
+                            colors = appCardColors(),
+                            border = appCardBorder(),
+                            elevation = appCardElevation(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelectColegio(c.codigo) }
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = c.nombre.ifBlank { c.codigo },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.LocationOn,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append(c.codigo)
+                                            if (c.localidad.isNotBlank()) append(" · ").append(c.localidad)
+                                            if (c.provincia.isNotBlank()) append(" (").append(c.provincia).append(")")
+                                            if (!c.barrioValencia.isNullOrBlank()) append(" · ").append(c.barrioValencia)
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    if (c.totalOfertadas > 0) {
+                                        StatusPill(label = "${c.totalOfertadas} ofertadas", color = MaterialTheme.colorScheme.primary)
+                                        if (c.vacantes > 0) {
+                                            StatusPill(label = "${c.vacantes} vac.", color = vacanteColor())
+                                        }
+                                        val totalSust = c.sustitucionesDeterminadas + c.sustitucionesIndeterminadas
+                                        if (totalSust > 0) {
+                                            StatusPill(label = "$totalSust sust.", color = sustitucionColor())
+                                        }
+                                    } else {
+                                        StatusPill(
+                                            label = "Sin plazas aún",
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -329,7 +578,7 @@ fun HistoricoScreen(
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
                             Text(
-                                text = "Las convocatorias procesadas en GitHub se guardan en texto ligero sin ocupar PDFs en tu móvil. Los PDFs locales solo conservan las hojas útiles.",
+                                text = "Pulsa cualquier convocatoria para descargar y ver únicamente las hojas de tus 4 especialidades (120, 121, 128 y 153). Nunca se guarda el PDF completo.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -393,17 +642,20 @@ private fun PdfArchiveCard(
     onShare: () -> Unit,
     onReprocess: () -> Unit
 ) {
+    val isResolucion = conv.tipoDocumento == "ADJUDICACION_MAESTROS" || conv.tipoDocumento == "ANEXO_ADJUDICACION"
     val sourceLabel = when (conv.source) {
         "WEB_AUTO" -> "Web auto"
         "WEB_MANUAL" -> "Web manual"
         "GITHUB_ARCHIVE" -> "Nube GitHub (0 MB PDF)"
+        "HISTORICO_GVA_BACKFILL", "GVA_ADMIN_SYNC" -> "Histórico GVA"
         "IMPORT_LOCAL" -> "Importado"
         else -> conv.source
     }
     Card(
         shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        colors = appCardColors(),
+        border = appCardBorder(),
+        elevation = appCardElevation(),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("pdf_archive_card_${conv.id}")
@@ -425,7 +677,7 @@ private fun PdfArchiveCard(
                     Icon(
                         Icons.Outlined.PictureAsPdf,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary
+                        tint = if (isResolucion) vacanteColor() else MaterialTheme.colorScheme.primary
                     )
                     Text(
                         conv.titulo,
@@ -434,15 +686,19 @@ private fun PdfArchiveCard(
                     )
                 }
                 StatusPill(
-                    label = if (conv.isActiveVersion) "v${conv.versionNumber} activa" else "v${conv.versionNumber} ant.",
-                    color = if (conv.isActiveVersion) BadgeVacante else MaterialTheme.colorScheme.onSurfaceVariant
+                    label = if (isResolucion) "Resolución" else "Oferta v${conv.versionNumber}",
+                    color = if (isResolucion) vacanteColor() else MaterialTheme.colorScheme.secondary
                 )
             }
 
-            val sizeSummary = if (conv.pdfLocalPath.isNotBlank() && conv.pdfFileSize > 0L) {
-                "${conv.pdfPageCount} hojas · ${formatFileSize(conv.pdfFileSize)} en móvil"
+            val hasLocal = conv.pdfLocalPath.isNotBlank() && java.io.File(conv.pdfLocalPath).exists()
+            val hasRemoteUrl = conv.pdfUrl.trim().let {
+                it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+            }
+            val sizeSummary = if (hasLocal && conv.pdfFileSize > 0L) {
+                "PDF recortado (4 esp.) · ${formatFileSize(conv.pdfFileSize)}"
             } else {
-                "${conv.pdfPageCount} hojas · Solo datos (0 MB PDF)"
+                "${conv.pdfPageCount} hojas PDF origen · Recorte 4 esp. bajo demanda"
             }
             Text(
                 "Doc.: ${MadridTime.formatDisplayDate(conv.fechaDocumento)} · $sourceLabel · $sizeSummary",
@@ -450,7 +706,11 @@ private fun PdfArchiveCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Text(
-                "${conv.matchingRowsExtracted} plazas guardadas de ${conv.totalRowsInPdf} filas del listado oficial",
+                if (isResolucion) {
+                    "${conv.matchingRowsExtracted} adjudicaciones anonimizadas (120, 121, 128, 153) de ${conv.totalRowsInPdf} filas"
+                } else {
+                    "${conv.matchingRowsExtracted} plazas guardadas (120, 121, 128, 153) de ${conv.totalRowsInPdf} filas"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -476,22 +736,22 @@ private fun PdfArchiveCard(
                 Text(
                     "Cambios vs versión previa: +${conv.addedCount} nuevas, ${conv.modifiedCount} mod., ${conv.removedCount} retiradas",
                     style = MaterialTheme.typography.labelSmall,
-                    color = BadgeSustitucion
+                    color = sustitucionColor()
                 )
             }
 
-            val hasLocal = conv.pdfLocalPath.isNotBlank()
-            val hasRemoteUrl = conv.pdfUrl.startsWith("https://", ignoreCase = true)
             if (hasLocal || hasRemoteUrl) {
                 Spacer(modifier = Modifier.height(2.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilledTonalButton(
                         onClick = onOpen,
-                        modifier = Modifier.height(48.dp)
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("open_trimmed_pdf_${conv.id}")
                     ) {
                         Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (hasLocal) "Abrir PDF" else "Abrir PDF web")
+                        Text(if (hasLocal) "Abrir PDF (4 esp.)" else "Ver PDF (4 esp.)")
                     }
                     if (hasLocal) {
                         OutlinedButton(
@@ -501,14 +761,6 @@ private fun PdfArchiveCard(
                             Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Compartir")
-                        }
-                        OutlinedButton(
-                            onClick = onReprocess,
-                            modifier = Modifier.height(48.dp)
-                        ) {
-                            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Reprocesar")
                         }
                     }
                 }
@@ -534,8 +786,9 @@ private fun SectionCard(
 ) {
     Card(
         shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        colors = appCardColors(),
+        border = appCardBorder(),
+        elevation = appCardElevation(),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {

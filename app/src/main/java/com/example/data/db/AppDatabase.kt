@@ -16,7 +16,7 @@ import com.example.data.holidays.HolidayDefaults
         CheckLogEntity::class,
         NotificationLogEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -49,7 +49,7 @@ abstract class AppDatabase : RoomDatabase() {
 
         suspend fun seedDefaultsIfEmpty(db: AppDatabase) {
             val allowed = SpecialtyDefaults.ALLOWED_CODES
-            // Strictly keep ONLY the requested Maestros specialties (120, 121, 128, 153, 156)
+            // Strictly keep ONLY the requested Maestros specialties (120, 121, 128, 153)
             val existingSpecs = db.especialidadDao().getAll()
             if (existingSpecs.isEmpty()) {
                 db.especialidadDao().insertIgnore(SpecialtyDefaults.initialEquivalences())
@@ -80,7 +80,7 @@ abstract class AppDatabase : RoomDatabase() {
 }
 
 object SpecialtyDefaults {
-    val ALLOWED_CODES = setOf("120", "121", "128", "153", "156")
+    val ALLOWED_CODES = setOf("120", "121", "128", "153")
 
     fun initialEquivalences(): List<EspecialidadEquivalenciaEntity> = listOf(
         EspecialidadEquivalenciaEntity(
@@ -114,14 +114,6 @@ object SpecialtyDefaults {
             cuerpoEsperado = "MAESTROS",
             enabled = true,
             nota = "Formación de Personas Adultas (cuerpo de Maestros)."
-        ),
-        EspecialidadEquivalenciaEntity(
-            codigo = "156",
-            grupo = "FPA",
-            nombreOficial = "FPA COMUNICACIÓN (INGLÉS)",
-            cuerpoEsperado = "MAESTROS",
-            enabled = true,
-            nota = "Formación de Personas Adultas - Comunicación Inglés (cuerpo de Maestros)."
         )
     )
 }

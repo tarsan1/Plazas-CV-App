@@ -131,9 +131,6 @@ object AppUpdater {
         localCode: Int,
         localName: String
     ): Boolean {
-        if (remoteCode != null && remoteCode > 0 && localCode > 0) {
-            if (remoteCode != localCode) return remoteCode > localCode
-        }
         val remoteParts = extractVersionParts(remoteName)
         val localParts = extractVersionParts(localName)
         if (remoteParts.isNotEmpty() && localParts.isNotEmpty()) {
@@ -144,6 +141,9 @@ object AppUpdater {
                 if (r != l) return r > l
             }
             return false
+        }
+        if (remoteCode != null && remoteCode > 0 && localCode > 0) {
+            return remoteCode > localCode
         }
         return false
     }

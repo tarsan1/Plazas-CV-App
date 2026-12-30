@@ -16,6 +16,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import com.example.ai.configureAppCheck
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -33,9 +34,12 @@ import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -61,17 +65,21 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.cloud.CloudLiveStatus
 import com.example.data.cloud.CloudSyncUiState
 import com.example.data.cloud.ConvocatoriaCloudDoc
 import com.example.data.cloud.FirestoreSyncRepository
+import com.example.data.cloud.HistoricalBatchUiState
+import com.example.data.cloud.HistoricalPdfImportEngine
 import com.example.ui.AppTab
 import com.example.ui.MainViewModel
 import com.example.ui.auth.attemptAutoSignIn
 import com.example.ui.auth.authStateFlow
 import com.example.ui.auth.signOutGoogle
 import com.example.ui.cloud.FirestoreCloudSyncViewModel
-import com.example.ui.components.CentroGeoEditorDialog
+import com.example.ui.cloud.HistoricalImportViewModel
 import com.example.ui.components.ColegioHistorySheet
+import com.example.ui.components.TrimmedPdfViewerDialog
 import com.example.ui.components.UpdateDialog
 import com.example.ui.screens.AjustesScreen
 import com.example.ui.screens.HistoricoScreen
@@ -81,7 +89,6 @@ import com.example.ui.screens.PlazasScreen
 import com.example.ui.theme.PlazasDocentesCVTheme
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -107,17 +114,22 @@ class MainActivity : ComponentActivity() {
             var isCloudSyncing by remember { mutableStateOf(false) }
             var uploadCloudAction by remember { mutableStateOf<(() -> Unit)?>(null) }
             var restoreCloudAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+            var retryLiveSyncAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+            var historicalStateSnapshot by remember { mutableStateOf(HistoricalBatchUiState()) }
+            var startHistoricalImportAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+            var stopHistoricalImportAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+            var retryHistoricalFailedAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
             val activeUser = currentUser
             if (activeUser != null) {
                 key(activeUser.uid) {
+                    val userEmailLabel = activeUser.email ?: activeUser.displayName ?: activeUser.uid
                     val cloudVm: FirestoreCloudSyncViewModel = viewModel(
                         key = activeUser.uid,
                         factory = viewModelFactory {
                             initializer {
                                 val app = checkNotNull(this[APPLICATION_KEY]) as PlazasApp
-                                val databaseId = app.getString(R.string.firestore_database_id)
-                                val firestoreDb = FirebaseFirestore.getInstance(databaseId)
+                                val firestoreDb = FirestoreSyncRepository.createMemoryOnlyFirestore(app)
                                 val cloudRepo = FirestoreSyncRepository(
                                     db = firestoreDb,
                                     database = app.container.database
@@ -130,22 +142,92 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     )
+                    val observedLive by cloudVm.liveHistoryState.collectAsStateWithLifecycle()
                     val observedCloud by cloudVm.cloudConvocatoriasState.collectAsStateWithLifecycle()
                     val observedSyncing by cloudVm.isSyncing.collectAsStateWithLifecycle()
                     val observedMsg by cloudVm.syncMessage.collectAsStateWithLifecycle()
 
+                    val histVm: HistoricalImportViewModel = viewModel(
+                        key = "hist_${activeUser.uid}",
+                        factory = viewModelFactory {
+                            initializer {
+                                val app = checkNotNull(this[APPLICATION_KEY]) as PlazasApp
+                                val firestoreDb = FirestoreSyncRepository.createMemoryOnlyFirestore(app)
+                                val cloudRepo = FirestoreSyncRepository(
+                                    db = firestoreDb,
+                                    database = app.container.database
+                                )
+                                HistoricalImportViewModel(
+                                    application = app,
+                                    importEngine = HistoricalPdfImportEngine(
+                                        context = app,
+                                        cloudRepo = cloudRepo
+                                    ),
+                                    userId = activeUser.uid
+                                )
+                            }
+                        }
+                    )
+                    val observedHist by histVm.uiState.collectAsStateWithLifecycle()
+                    LaunchedEffect(observedHist) { historicalStateSnapshot = observedHist }
+                    DisposableEffect(histVm) {
+                        startHistoricalImportAction = { histVm.startImport(onlyFailedOrPending = true) }
+                        stopHistoricalImportAction = { histVm.stopImport() }
+                        retryHistoricalFailedAction = { histVm.retryFailed() }
+                        onDispose {
+                            startHistoricalImportAction = null
+                            stopHistoricalImportAction = null
+                            retryHistoricalFailedAction = null
+                            historicalStateSnapshot = HistoricalBatchUiState()
+                        }
+                    }
+
+                    LaunchedEffect(observedLive, userEmailLabel) {
+                        when (val live = observedLive) {
+                            is CloudSyncUiState.Loading -> vm.updateCloudLiveState(
+                                status = CloudLiveStatus.Loading,
+                                history = null,
+                                userEmail = userEmailLabel
+                            )
+                            is CloudSyncUiState.Error -> vm.updateCloudLiveState(
+                                status = CloudLiveStatus.Error(live.message),
+                                history = null,
+                                userEmail = userEmailLabel
+                            )
+                            is CloudSyncUiState.Success -> vm.updateCloudLiveState(
+                                status = CloudLiveStatus.Loaded(
+                                    convocatoriasCount = live.data.convocatorias.size,
+                                    plazasCount = live.data.plazas.size
+                                ),
+                                history = live.data,
+                                userEmail = userEmailLabel
+                            )
+                        }
+                    }
+
                     LaunchedEffect(observedCloud) { cloudStateSnapshot = observedCloud }
                     LaunchedEffect(observedSyncing) { isCloudSyncing = observedSyncing }
-                    DisposableEffect(cloudVm) {
+                    DisposableEffect(cloudVm, observedLive) {
                         uploadCloudAction = { cloudVm.uploadPendingToCloud(silent = false) }
                         restoreCloudAction = {
+                            cloudVm.retryLiveSync()
                             cloudVm.restoreFromCloud(onRestored = { vm.refreshScheduleStatus() })
+                        }
+                        retryLiveSyncAction = {
+                            if (observedLive is CloudSyncUiState.Error) {
+                                cloudVm.retryLiveSync()
+                            }
+                        }
+                        vm.setUploadParsedCallback { parsed ->
+                            cloudVm.uploadParsedConvocatoria(parsed)
                         }
                         onDispose {
                             uploadCloudAction = null
                             restoreCloudAction = null
+                            retryLiveSyncAction = null
                             cloudStateSnapshot = null
                             isCloudSyncing = false
+                            vm.setUploadParsedCallback(null)
                         }
                     }
 
@@ -156,22 +238,25 @@ class MainActivity : ComponentActivity() {
                             cloudVm.clearSyncMessage()
                         }
                     }
-
-                    LaunchedEffect(
-                        activeUser.uid,
-                        state.convocatorias.size,
-                        state.preferences.autoFirestoreBackup
-                    ) {
-                        if (state.preferences.autoFirestoreBackup && state.convocatorias.isNotEmpty()) {
-                            cloudVm.uploadPendingToCloud(silent = true)
-                        }
-                    }
                 }
             } else {
-                cloudStateSnapshot = null
-                isCloudSyncing = false
-                uploadCloudAction = null
-                restoreCloudAction = null
+                LaunchedEffect(Unit) {
+                    cloudStateSnapshot = null
+                    isCloudSyncing = false
+                    uploadCloudAction = null
+                    restoreCloudAction = null
+                    retryLiveSyncAction = null
+                    historicalStateSnapshot = HistoricalBatchUiState()
+                    startHistoricalImportAction = null
+                    stopHistoricalImportAction = null
+                    retryHistoricalFailedAction = null
+                    vm.setUploadParsedCallback(null)
+                    vm.updateCloudLiveState(
+                        status = CloudLiveStatus.SignedOut,
+                        history = null,
+                        userEmail = null
+                    )
+                }
             }
 
             LaunchedEffect(Unit) {
@@ -190,6 +275,7 @@ class MainActivity : ComponentActivity() {
                     if (event == Lifecycle.Event.ON_RESUME) {
                         vm.onResumeFromSystemSettings()
                         vm.checkUpdateOnResume()
+                        retryLiveSyncAction?.invoke()
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
@@ -199,12 +285,6 @@ class MainActivity : ComponentActivity() {
             val notifPermLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.RequestPermission()
             ) { /* handled gracefully */ }
-
-            val pdfPickerLauncher = rememberLauncherForActivityResult(
-                ActivityResultContracts.OpenDocument()
-            ) { uri ->
-                if (uri != null) vm.importPdf(uri)
-            }
 
             val backupPickerLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.OpenDocument()
@@ -256,23 +336,35 @@ class MainActivity : ComponentActivity() {
                     contentWindowInsets = WindowInsets.safeDrawing,
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     bottomBar = {
-                        NavigationBar {
-                            AppTab.entries.forEach { tab ->
-                                val selected = state.activeTab == tab
-                                val icon = when (tab) {
-                                    AppTab.INICIO -> if (selected) Icons.Filled.Home else Icons.Outlined.Home
-                                    AppTab.PLAZAS -> if (selected) Icons.Filled.ListAlt else Icons.Outlined.ListAlt
-                                    AppTab.MAPA -> if (selected) Icons.Filled.Map else Icons.Outlined.Map
-                                    AppTab.HISTORICO -> if (selected) Icons.Filled.Analytics else Icons.Outlined.Analytics
-                                    AppTab.AJUSTES -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
+                        Column {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            NavigationBar(
+                                containerColor = MaterialTheme.colorScheme.surface
+                            ) {
+                                AppTab.entries.forEach { tab ->
+                                    val selected = state.activeTab == tab
+                                    val icon = when (tab) {
+                                        AppTab.INICIO -> if (selected) Icons.Filled.Home else Icons.Outlined.Home
+                                        AppTab.PLAZAS -> if (selected) Icons.Filled.ListAlt else Icons.Outlined.ListAlt
+                                        AppTab.MAPA -> if (selected) Icons.Filled.Map else Icons.Outlined.Map
+                                        AppTab.HISTORICO -> if (selected) Icons.Filled.Analytics else Icons.Outlined.Analytics
+                                        AppTab.AJUSTES -> if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
+                                    }
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = { vm.selectTab(tab) },
+                                        icon = { Icon(icon, contentDescription = tab.label) },
+                                        label = { Text(tab.label, maxLines = 1) },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            selectedTextColor = MaterialTheme.colorScheme.primary,
+                                            indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                        ),
+                                        modifier = Modifier.testTag("nav_${tab.name.lowercase()}")
+                                    )
                                 }
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = { vm.selectTab(tab) },
-                                    icon = { Icon(icon, contentDescription = tab.label) },
-                                    label = { Text(tab.label, maxLines = 1) },
-                                    modifier = Modifier.testTag("nav_${tab.name.lowercase()}")
-                                )
                             }
                         }
                     }
@@ -285,8 +377,6 @@ class MainActivity : ComponentActivity() {
                         when (state.activeTab) {
                             AppTab.INICIO -> InicioScreen(
                                 state = state,
-                                onCheckNow = vm::checkNow,
-                                onImportPdf = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
                                 onOpenTab = vm::selectTab,
                                 onOpenPdfArchive = vm::openPdfArchive,
                                 onSelectGlobalScope = vm::setGlobalSpecialtyScope,
@@ -336,7 +426,6 @@ class MainActivity : ComponentActivity() {
                             AppTab.MAPA -> MapaScreen(
                                 state = state,
                                 onSyncGeo = vm::syncGeoCatalogs,
-                                onSelectCentro = vm::openCentroEditor,
                                 onOpenColegioHistory = vm::openColegioHistory,
                                 onConsumeMapFocus = vm::consumeMapFocus
                             )
@@ -346,25 +435,26 @@ class MainActivity : ComponentActivity() {
                                 onOpenConvocatoriaPdf = vm::openConvocatoriaPdfOrUrl,
                                 onShareLocalPdf = vm::shareLocalPdf,
                                 onReprocess = vm::reprocessConvocatoria,
-                                onSelectColegio = vm::openColegioHistory
+                                onSelectColegio = vm::openColegioHistory,
+                                onSyncGeo = vm::syncGeoCatalogs
                             )
                             AppTab.AJUSTES -> AjustesScreen(
                                 state = state,
                                 onUpdatePrefs = vm::updatePreferences,
                                 onToggleEspecialidad = vm::toggleEspecialidad,
-                                onAddHoliday = vm::addManualHoliday,
-                                onToggleHoliday = vm::toggleHoliday,
-                                onDeleteHoliday = vm::deleteHoliday,
                                 onTestNotification = vm::sendTestNotification,
                                 onExportCsv = vm::exportCsv,
                                 onExportBackup = vm::exportBackupJson,
                                 onPickRestoreBackup = { backupPickerLauncher.launch(arrayOf("application/json", "text/*")) },
                                 onSyncGeo = vm::syncGeoCatalogs,
-                                onClearLocalStorage = vm::clearLocalStorage,
                                 onCheckUpdate = { src -> vm.checkForAppUpdate(manual = true, sourceOverride = src) },
                                 cloudUserEmail = activeUser?.email ?: activeUser?.displayName ?: activeUser?.uid,
                                 cloudState = cloudStateSnapshot,
                                 isCloudSyncing = isCloudSyncing,
+                                historicalImportState = historicalStateSnapshot,
+                                onStartHistoricalImport = { startHistoricalImportAction?.invoke() },
+                                onStopHistoricalImport = { stopHistoricalImportAction?.invoke() },
+                                onRetryHistoricalFailed = { retryHistoricalFailedAction?.invoke() },
                                 onUploadToFirestore = { uploadCloudAction?.invoke() },
                                 onRestoreFromFirestore = { restoreCloudAction?.invoke() },
                                 onSignOutGoogle = {
@@ -402,14 +492,21 @@ class MainActivity : ComponentActivity() {
                                 (it.plaza.centroCodigo.isBlank() && it.plaza.centroNombre == selectedColegioCode)
                         }
                         val centroEntity = state.centros.firstOrNull { it.codigo == selectedColegioCode }
+                        val schoolPersistence = remember(state.persistenceMetricsByKey, selectedColegioCode) {
+                            com.example.data.pdf.PlazaPersistenceAnalyzer.summarizeBySchool(
+                                metrics = state.persistenceMetricsByKey.values.toList(),
+                                centroCodigo = selectedColegioCode
+                            )
+                        }
                         BackHandler { vm.openColegioHistory(null) }
                         ColegioHistorySheet(
                             colegio = colegioSummary,
                             plazas = colegioPlazas,
                             centroEntity = centroEntity,
+                            persistenceSummary = schoolPersistence,
+                            persistenceMetricsByKey = state.persistenceMetricsByKey,
                             onDismiss = { vm.openColegioHistory(null) },
                             onOpenMap = vm::focusCentroOnMap,
-                            onEditLocation = vm::openCentroEditor,
                             onOpenPdfForConv = { convId ->
                                 state.convocatorias.firstOrNull { it.id == convId }?.let(vm::openConvocatoriaPdfOrUrl)
                             }
@@ -417,17 +514,12 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                val editingCentro = state.selectedCentro
-                if (editingCentro != null) {
-                    BackHandler { vm.openCentroEditor(null) }
-                    CentroGeoEditorDialog(
-                        centro = editingCentro,
-                        onDismiss = { vm.openCentroEditor(null) },
-                        onSave = { lat, lon, barrio, distrito ->
-                            vm.saveManualGeo(editingCentro.codigo, lat, lon, barrio, distrito)
-                        }
-                    )
-                }
+                TrimmedPdfViewerDialog(
+                    state = state.trimmedPdfViewerState,
+                    onDismiss = vm::closeTrimmedPdfViewer,
+                    onSharePdf = vm::shareTrimmedPdfFile,
+                    onOpenExternal = vm::openTrimmedPdfExternal
+                )
 
                 val pendingBackup = state.pendingBackupPreview
                 if (pendingBackup != null) {

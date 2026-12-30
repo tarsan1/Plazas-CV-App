@@ -11,6 +11,7 @@ import org.json.JSONObject
 import java.io.File
 import java.net.URLEncoder
 import java.nio.charset.Charset
+import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -74,7 +75,21 @@ class CentrosCatalogSync(
             val res = applyParsedRows(parsed, sourceTag, existingMap, barrios)
             updatedTotal += res.first
             skippedManual = maxOf(skippedManual, res.second)
-            notes.add("$sourceTag: ${res.first} centros")
+            // When we have the complete official GVA public catalog, purge stale non-public catalog rows
+            if (parsed.size >= 500) {
+                val publicCodes = parsed.mapTo(HashSet(parsed.size)) { it.codigo }
+                val catalogSources = setOf("GVA_DADES_OBERTES", "GVA_ICV", "VALENCIA_OPENDATA", "OSM_NOMINATIM")
+                val staleCodes = existingMap.values
+                    .filter { !it.geoLockedByUser && it.geoSource in catalogSources && it.codigo !in publicCodes }
+                    .map { it.codigo }
+                if (staleCodes.isNotEmpty()) {
+                    staleCodes.chunked(500).forEach { chunk ->
+                        centroDao.deleteByCodigos(chunk)
+                        chunk.forEach { existingMap.remove(it) }
+                    }
+                }
+            }
+            notes.add("$sourceTag: ${res.first} centros públicos")
             if (res.first > 0) break // ya obtuvimos el catálogo principal completo
         }
 
@@ -129,10 +144,10 @@ class CentrosCatalogSync(
         }
 
         val summaryText = if (updatedTotal > 0) {
-            "Ubicaciones actualizadas: $updatedTotal (${notes.joinToString(" · ")})" +
+            "Centros públicos actualizados: $updatedTotal (${notes.joinToString(" · ")})" +
                 if (skippedManual > 0) " · $skippedManual manuales respetados." else "."
         } else {
-            "No se pudieron obtener nuevas coordenadas desde Internet. Revisa tu conexión o pulsa Sincronizar de nuevo."
+            "No se pudieron obtener nuevos centros públicos desde Internet. Revisa tu conexión o vuelve a intentarlo."
         }
 
         return GeoSyncResult(
@@ -483,6 +498,17 @@ class CentrosCatalogSync(
                 }.replace(Regex("""\D"""), "")
                 val codigo = if (rawCode.length in 6..8) rawCode.padStart(8, '0') else continue
 
+                val regimen = props.optString("regimen")
+                    .ifBlank { props.optString("regim") }
+                    .ifBlank { props.optString("naturaleza") }
+                    .ifBlank { props.optString("naturalesa") }
+                val titular = props.optString("titularidad")
+                    .ifBlank { props.optString("titularitat") }
+                    .ifBlank { props.optString("titular") }
+                val denGen = props.optString("dgenerica")
+                    .ifBlank { props.optString("denominacion_generica") }
+                if (!isPublicSchoolRegimen(regimen, titular, denGen)) continue
+
                 val nombre = props.optString("dlibre").ifBlank {
                     props.optString("despecific").ifBlank { props.optString("nombre") }
                 }.trim()
@@ -494,6 +520,41 @@ class CentrosCatalogSync(
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    internal fun isPublicSchoolRegimen(
+        regimenRaw: String,
+        titularRaw: String,
+        denGenericaRaw: String = ""
+    ): Boolean {
+        fun norm(s: String): String =
+            Normalizer.normalize(s, Normalizer.Form.NFD)
+                .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+                .uppercase(Locale.ROOT)
+                .trim()
+
+        val reg = norm(regimenRaw)
+        val tit = norm(titularRaw)
+        val gen = norm(denGenericaRaw)
+        val combined = "$reg $tit $gen"
+
+        val privateTokens = listOf(
+            "PRIVAD", "PRIVAT", "CONCERT", "SUBVENCION", "COOPERATIV",
+            "FUNDACION", "FUNDACIO", "DIOCES", "PARROQ", "RELIGIOS",
+            "S.L.", "S.A.", "S.L.L", "SOCIEDAD"
+        )
+        if (privateTokens.any { combined.contains(it) }) return false
+        if (gen == "CC" || gen == "CPR" || gen.startsWith("CPR ") || gen.startsWith("CC ")) return false
+
+        if (reg.isNotBlank() || tit.isNotBlank()) {
+            val publicTokens = listOf(
+                "PUBLIC", "GENERALITAT", "CONSELLERIA", "AJUNTAMENT",
+                "AYUNTAMIENTO", "MUNICIPAL", "MINISTERIO", "DIPUTACI", "ESTATAL"
+            )
+            val regTit = "$reg $tit"
+            return publicTokens.any { regTit.contains(it) }
+        }
+        return true
     }
 
     internal fun parseGvaCsv(csvText: String): List<CsvCentroRow> {
@@ -521,12 +582,20 @@ class CentrosCatalogSync(
         val idxLat = findCol("latitud", "lat", "coord_y")
         val idxLon = findCol("longitud", "lon", "lng", "coord_x")
         val idxGeom = findCol("geom", "the_geom", "geometry")
+        val idxRegimen = findCol("regimen", "regim", "règim", "naturaleza", "naturalesa", "tipus_titularitat")
+        val idxTitular = findCol("titularidad", "titularitat", "titular", "dependencia")
+        val idxDenGen = findCol("denominacion_generica", "denominacio_generica", "dgenerica", "tipo_centro", "tipus_centre")
 
         if (idxCod < 0) return emptyList()
 
         val result = mutableListOf<CsvCentroRow>()
         for (i in 1 until lines.size) {
             val cols = splitCsvLine(lines[i], separator)
+            val regimenRaw = if (idxRegimen >= 0) cols.getOrNull(idxRegimen).orEmpty() else ""
+            val titularRaw = if (idxTitular >= 0) cols.getOrNull(idxTitular).orEmpty() else ""
+            val denGenRaw = if (idxDenGen >= 0) cols.getOrNull(idxDenGen).orEmpty() else ""
+            if (!isPublicSchoolRegimen(regimenRaw, titularRaw, denGenRaw)) continue
+
             val rawCod = cols.getOrNull(idxCod)?.trim()?.replace(Regex("""\D"""), "").orEmpty()
             val codigo = if (rawCod.length in 6..8) rawCod.padStart(8, '0') else continue
 

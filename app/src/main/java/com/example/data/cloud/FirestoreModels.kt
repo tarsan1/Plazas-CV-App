@@ -1,6 +1,9 @@
 package com.example.data.cloud
 
 import androidx.annotation.Keep
+import com.example.data.db.CentroEntity
+import com.example.data.db.ConvocatoriaEntity
+import com.example.data.db.PlazaConCentro
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.FieldValue
@@ -26,6 +29,17 @@ data class ConvocatoriaCloudDoc(
     val chunkCount: Int = 0,
     val etag: String? = null,
     val lastModifiedHeader: String? = null,
+    val nombreArchivo: String? = null,
+    val tipoProcedimiento: String? = null,
+    val tipoDocumento: String? = null,
+    val caracter: String? = null,
+    val cuerpoDocente: String? = null,
+    val fechaPublicacion: String? = null,
+    val esDificilCobertura: Boolean? = null,
+    val aiAnalyzed: Boolean? = null,
+    val aiSummary: String? = null,
+    val notaValidacion: String? = null,
+    val duplicadoDe: String? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -47,6 +61,17 @@ data class ConvocatoriaCloudDoc(
             "chunkCount" to chunkCount.coerceIn(0, 500),
             "etag" to etag?.take(256)?.takeIf { it.isNotBlank() },
             "lastModifiedHeader" to lastModifiedHeader?.take(128)?.takeIf { it.isNotBlank() },
+            "nombreArchivo" to nombreArchivo?.take(200)?.takeIf { it.isNotBlank() },
+            "tipoProcedimiento" to tipoProcedimiento?.take(64)?.takeIf { it.isNotBlank() },
+            "tipoDocumento" to tipoDocumento?.take(64)?.takeIf { it.isNotBlank() },
+            "caracter" to caracter?.take(32)?.takeIf { it.isNotBlank() },
+            "cuerpoDocente" to cuerpoDocente?.take(128)?.takeIf { it.isNotBlank() },
+            "fechaPublicacion" to fechaPublicacion?.take(64)?.takeIf { it.isNotBlank() },
+            "esDificilCobertura" to esDificilCobertura,
+            "aiAnalyzed" to aiAnalyzed,
+            "aiSummary" to aiSummary?.take(600)?.takeIf { it.isNotBlank() },
+            "notaValidacion" to notaValidacion?.take(400)?.takeIf { it.isNotBlank() },
+            "duplicadoDe" to duplicadoDe?.take(128)?.takeIf { it.isNotBlank() },
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp()
         )
@@ -79,6 +104,20 @@ sealed interface CloudSyncUiState<out T> {
     data object Loading : CloudSyncUiState<Nothing>
     data class Success<T>(val data: T) : CloudSyncUiState<T>
     data class Error(val message: String) : CloudSyncUiState<Nothing>
+}
+
+data class CloudHistoryData(
+    val convocatorias: List<ConvocatoriaEntity> = emptyList(),
+    val plazas: List<PlazaConCentro> = emptyList(),
+    val centros: List<CentroEntity> = emptyList(),
+    val rawDocs: List<ConvocatoriaCloudDoc> = emptyList()
+)
+
+sealed interface CloudLiveStatus {
+    data object SignedOut : CloudLiveStatus
+    data object Loading : CloudLiveStatus
+    data class Loaded(val convocatoriasCount: Int, val plazasCount: Int) : CloudLiveStatus
+    data class Error(val message: String) : CloudLiveStatus
 }
 
 data class CloudUploadResult(

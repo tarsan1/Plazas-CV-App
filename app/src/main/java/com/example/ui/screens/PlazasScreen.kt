@@ -1,14 +1,18 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -81,15 +85,22 @@ import com.example.data.model.PlazaFilter
 import com.example.data.model.PlazaSortOrder
 import com.example.data.model.PlazaTypes
 import com.example.data.model.SpecialtyGroup
+import com.example.data.pdf.CoverageStatus
 import com.example.data.pdf.GvaPdfExtractor
+import com.example.data.pdf.PlazaPersistenceAnalyzer
+import com.example.data.pdf.PlazaPersistenceMetric
 import com.example.ui.MainUiState
 import com.example.ui.components.EmptyStateBox
 import com.example.ui.components.StatusPill
+import com.example.ui.components.appCardBorder
+import com.example.ui.components.appCardColors
+import com.example.ui.components.appCardElevation
 import com.example.ui.components.specialtyColor
 import com.example.ui.components.tipoColor
-import com.example.ui.theme.BadgeNueva
-import com.example.ui.theme.BadgeSustitucion
-import com.example.ui.theme.BadgeVacante
+import com.example.ui.theme.indeterminadaColor
+import com.example.ui.theme.nuevaColor
+import com.example.ui.theme.sustitucionColor
+import com.example.ui.theme.vacanteColor
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -222,7 +233,7 @@ fun PlazasScreen(
                     icon = Icons.Outlined.School,
                     title = if (state.scopedPlazas.isEmpty()) "Aún no hay plazas" else "Sin resultados",
                     description = if (state.scopedPlazas.isEmpty()) {
-                        "Comprueba la web oficial desde Inicio o importa un PDF para empezar a filtrar las especialidades (120, 121, 128, 153, 156) o cambia el filtro superior de Inicio."
+                        "Conecta tu cuenta de Google en Inicio para leer tus convocatorias en directo desde Firestore, o pulsa «Comprobar» (solo 120, 121, 128 y 153)."
                     } else {
                         "Prueba a ajustar o limpiar los filtros activos."
                     },
@@ -237,7 +248,16 @@ fun PlazasScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(items = state.filteredPlazas, key = { it.plaza.id }) { item ->
-                        PlazaCard(item = item, onClick = { onSelectPlaza(item) })
+                        val pKey = PlazaPersistenceAnalyzer.plazaKeyFor(
+                            item.plaza.centroCodigo,
+                            item.plaza.lloc,
+                            item.plaza.especialidadCodigo
+                        )
+                        PlazaCard(
+                            item = item,
+                            persistenceMetric = state.persistenceMetricsByKey[pKey],
+                            onClick = { onSelectPlaza(item) }
+                        )
                     }
                 }
             }
@@ -303,8 +323,14 @@ fun PlazasScreen(
             onDismissRequest = { onSelectPlaza(null) },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ) {
+            val selKey = PlazaPersistenceAnalyzer.plazaKeyFor(
+                selected.plaza.centroCodigo,
+                selected.plaza.lloc,
+                selected.plaza.especialidadCodigo
+            )
             PlazaDetailSheet(
                 item = selected,
+                persistenceMetric = state.persistenceMetricsByKey[selKey],
                 onOpenPdf = { onOpenPdfForConv(selected.plaza.convocatoriaId) },
                 onOpenColegio = {
                     onSelectPlaza(null)
@@ -324,8 +350,9 @@ private fun ColegioCard(
 ) {
     Card(
         shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        colors = appCardColors(),
+        border = appCardBorder(),
+        elevation = appCardElevation(),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
@@ -361,9 +388,9 @@ private fun ColegioCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                StatusPill(label = "Vac: ${colegio.vacantes}", color = BadgeVacante)
-                StatusPill(label = "Sust. det.: ${colegio.sustitucionesDeterminadas}", color = BadgeSustitucion)
-                StatusPill(label = "Sust. indet.: ${colegio.sustitucionesIndeterminadas}", color = Color(0xFFA8325D))
+                StatusPill(label = "Vac: ${colegio.vacantes}", color = vacanteColor())
+                StatusPill(label = "Sust. det.: ${colegio.sustitucionesDeterminadas}", color = sustitucionColor())
+                StatusPill(label = "Sust. indet.: ${colegio.sustitucionesIndeterminadas}", color = indeterminadaColor())
                 val rangeText = if (colegio.horasMin == colegio.horasMax) {
                     "${String.format(Locale.forLanguageTag("es-ES"), "%.1f", colegio.horasMax).removeSuffix(",0")} h"
                 } else {
@@ -379,10 +406,12 @@ private fun ColegioCard(
 @Composable
 private fun PlazaCard(
     item: PlazaConCentro,
+    persistenceMetric: PlazaPersistenceMetric? = null,
     onClick: () -> Unit
 ) {
     val p = item.plaza
     val c = item.centro
+    val specAccent = specialtyColor(p.especialidadGrupo)
     val horasText = if (p.horasInferidaCompleta) {
         "23 h (completa)"
     } else {
@@ -391,14 +420,22 @@ private fun PlazaCard(
 
     Card(
         shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        colors = appCardColors(),
+        border = appCardBorder(),
+        elevation = appCardElevation(),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
             .testTag("plaza_card_${p.id}")
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+            Box(
+                modifier = Modifier
+                    .width(5.dp)
+                    .fillMaxHeight()
+                    .background(specAccent)
+            )
+            Column(modifier = Modifier.weight(1f).padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -407,12 +444,12 @@ private fun PlazaCard(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                     StatusPill(
                         label = "${SpecialtyGroup.fromNameOrDefault(p.especialidadGrupo).shortLabel} (${p.especialidadCodigo})",
-                        color = specialtyColor(p.especialidadGrupo)
+                        color = specAccent
                     )
                     if (p.diffStatus == "NUEVA" || p.diffStatus == "MODIFICADA") {
                         StatusPill(
                             label = if (p.diffStatus == "NUEVA") "Nueva" else "Modificada",
-                            color = if (p.diffStatus == "NUEVA") BadgeNueva else BadgeSustitucion
+                            color = if (p.diffStatus == "NUEVA") nuevaColor() else sustitucionColor()
                         )
                     }
                 }
@@ -465,7 +502,25 @@ private fun PlazaCard(
                     StatusPill(label = p.reqLing, color = MaterialTheme.colorScheme.secondary)
                 }
                 if (p.itinerante) {
-                    StatusPill(label = "Itinerante", color = BadgeSustitucion)
+                    StatusPill(label = "Itinerante", color = sustitucionColor())
+                }
+                if (persistenceMetric != null && (
+                        persistenceMetric.confirmadaPorResolucion ||
+                            persistenceMetric.estadoCobertura == CoverageStatus.REITERADA_NO_CUBIERTA ||
+                            persistenceMetric.estadoCobertura == CoverageStatus.QUEDO_DESIERTA ||
+                            persistenceMetric.esNuevaRespectoAOtraDelCentro
+                        )
+                ) {
+                    val pColor = when {
+                        persistenceMetric.confirmadaPorResolucion -> vacanteColor()
+                        persistenceMetric.estadoCobertura == CoverageStatus.REITERADA_NO_CUBIERTA -> sustitucionColor()
+                        persistenceMetric.estadoCobertura == CoverageStatus.QUEDO_DESIERTA -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                    StatusPill(
+                        label = PlazaPersistenceAnalyzer.detectSchoolTransitionNote(persistenceMetric),
+                        color = pColor
+                    )
                 }
             }
 
@@ -489,6 +544,7 @@ private fun PlazaCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
             }
         }
     }
@@ -787,6 +843,7 @@ private fun FiltersSheetContent(
 @Composable
 private fun PlazaDetailSheet(
     item: PlazaConCentro,
+    persistenceMetric: PlazaPersistenceMetric? = null,
     onOpenPdf: () -> Unit,
     onOpenColegio: () -> Unit,
     onClose: () -> Unit
@@ -840,6 +897,13 @@ private fun PlazaDetailSheet(
         )
         if (p.observaciones.isNotBlank()) {
             DetailRow(Icons.Outlined.Notes, "Observaciones", p.observaciones)
+        }
+        if (persistenceMetric != null) {
+            DetailRow(
+                Icons.Outlined.Schedule,
+                "Seguimiento en resoluciones",
+                PlazaPersistenceAnalyzer.detectSchoolTransitionNote(persistenceMetric)
+            )
         }
         DetailRow(
             Icons.Outlined.PictureAsPdf,

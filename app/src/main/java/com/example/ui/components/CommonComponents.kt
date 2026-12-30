@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,9 +38,31 @@ import androidx.compose.ui.unit.dp
 import com.example.data.model.NamedCount
 import com.example.data.model.SpecialtyGroup
 import com.example.data.model.TimePoint
-import com.example.ui.theme.BadgeNueva
-import com.example.ui.theme.BadgeSustitucion
-import com.example.ui.theme.BadgeVacante
+import com.example.ui.theme.LocalIsDarkTheme
+import com.example.ui.theme.SpecFpaDark
+import com.example.ui.theme.SpecFpaLight
+import com.example.ui.theme.SpecInfantilDark
+import com.example.ui.theme.SpecInfantilLight
+import com.example.ui.theme.SpecInglesDark
+import com.example.ui.theme.SpecInglesLight
+import com.example.ui.theme.SpecPrimariaDark
+import com.example.ui.theme.SpecPrimariaLight
+import com.example.ui.theme.indeterminadaColor
+import com.example.ui.theme.nuevaColor
+import com.example.ui.theme.sustitucionColor
+import com.example.ui.theme.vacanteColor
+
+@Composable
+@ReadOnlyComposable
+fun appCardBorder(): BorderStroke = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+
+@Composable
+fun appCardColors() = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+
+@Composable
+fun appCardElevation() = CardDefaults.cardElevation(
+    defaultElevation = if (LocalIsDarkTheme.current) 0.dp else 1.5.dp
+)
 
 @Composable
 fun MetricCard(
@@ -49,11 +73,13 @@ fun MetricCard(
     modifier: Modifier = Modifier,
     accent: Color = MaterialTheme.colorScheme.primary
 ) {
+    val isDark = LocalIsDarkTheme.current
     Card(
         modifier = modifier,
         shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+        colors = appCardColors(),
+        border = appCardBorder(),
+        elevation = appCardElevation()
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
@@ -62,9 +88,9 @@ fun MetricCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(30.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(accent.copy(alpha = 0.14f)),
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(accent.copy(alpha = if (isDark) 0.22f else 0.13f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -77,7 +103,7 @@ fun MetricCard(
                 Text(
                     text = title,
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -85,7 +111,7 @@ fun MetricCard(
             Spacer(modifier = Modifier.height(10.dp))
             Text(
                 text = value,
-                style = MaterialTheme.typography.headlineSmall,
+                style = MaterialTheme.typography.headlineMedium,
                 color = MaterialTheme.colorScheme.onSurface,
                 fontWeight = FontWeight.Bold
             )
@@ -108,35 +134,44 @@ fun StatusPill(
     color: Color,
     modifier: Modifier = Modifier
 ) {
+    val isDark = LocalIsDarkTheme.current
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(999.dp),
-        color = color.copy(alpha = 0.14f)
+        color = color.copy(alpha = if (isDark) 0.20f else 0.12f),
+        border = BorderStroke(1.dp, color.copy(alpha = if (isDark) 0.55f else 0.35f))
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             color = color,
-            fontWeight = FontWeight.SemiBold,
+            fontWeight = FontWeight.Bold,
             maxLines = 1,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
         )
     }
 }
 
-fun specialtyColor(grupo: String): Color = when (SpecialtyGroup.fromNameOrDefault(grupo)) {
-    SpecialtyGroup.PRIMARIA -> Color(0xFF0D586B)
-    SpecialtyGroup.INFANTIL -> Color(0xFF1F7A73)
-    SpecialtyGroup.INGLES -> Color(0xFF2F6B9A)
-    SpecialtyGroup.FPA -> Color(0xFF6B5B95)
+@Composable
+@ReadOnlyComposable
+fun specialtyColor(grupo: String): Color {
+    val dark = LocalIsDarkTheme.current
+    return when (SpecialtyGroup.fromNameOrDefault(grupo)) {
+        SpecialtyGroup.PRIMARIA -> if (dark) SpecPrimariaDark else SpecPrimariaLight
+        SpecialtyGroup.INFANTIL -> if (dark) SpecInfantilDark else SpecInfantilLight
+        SpecialtyGroup.INGLES -> if (dark) SpecInglesDark else SpecInglesLight
+        SpecialtyGroup.FPA -> if (dark) SpecFpaDark else SpecFpaLight
+    }
 }
 
+@Composable
+@ReadOnlyComposable
 fun tipoColor(tipo: String, esSustitucion: Boolean): Color = when {
-    tipo.contains("INDETERMINAD", ignoreCase = true) -> Color(0xFFA8325D)
-    tipo.contains("DETERMINAD", ignoreCase = true) -> BadgeSustitucion
-    esSustitucion -> BadgeSustitucion
-    tipo.contains("VACANT", ignoreCase = true) -> BadgeVacante
-    else -> BadgeNueva
+    tipo.contains("INDETERMINAD", ignoreCase = true) -> indeterminadaColor()
+    tipo.contains("DETERMINAD", ignoreCase = true) -> sustitucionColor()
+    esSustitucion -> sustitucionColor()
+    tipo.contains("VACANT", ignoreCase = true) -> vacanteColor()
+    else -> nuevaColor()
 }
 
 @Composable
@@ -272,8 +307,8 @@ fun EvolutionLineChart(
     modifier: Modifier = Modifier
 ) {
     val lineOfertadas = MaterialTheme.colorScheme.primary
-    val lineSust = BadgeSustitucion
-    val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+    val lineSust = sustitucionColor()
+    val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
     val maxY = (points.maxOfOrNull { it.totalOfertadas } ?: 1).coerceAtLeast(1)
 
     Column(modifier = modifier.fillMaxWidth()) {

@@ -36,7 +36,9 @@ data class ConvocatoriaEntity(
     val removedCount: Int = 0,
     val etag: String? = null,
     val lastModifiedHeader: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val tipoDocumento: String = "PUESTOS_PROVISIONALES",
+    val caracter: String = "PROVISIONAL"
 )
 
 @Entity(
@@ -76,7 +78,8 @@ data class PlazaEntity(
     val pdfRowNumber: Int,
     val fechaAdjudicacion: String,
     val diffStatus: String = "NORMAL", // NORMAL | NUEVA | MODIFICADA | RETIRADA
-    val isVisible: Boolean = true
+    val isVisible: Boolean = true,
+    val situacionPlaza: String = "OFERTADA" // OFERTADA | ADJUDICADA
 )
 
 @Entity(tableName = "centros")

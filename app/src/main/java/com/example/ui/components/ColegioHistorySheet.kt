@@ -15,7 +15,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Directions
-import androidx.compose.material.icons.outlined.EditLocationAlt
 import androidx.compose.material.icons.outlined.LocationOn
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.Notes
@@ -48,8 +47,13 @@ import com.example.data.geo.ValenciaGeoCatalog
 import com.example.data.holidays.MadridTime
 import com.example.data.model.ColegioSummary
 import com.example.data.model.SpecialtyGroup
-import com.example.ui.theme.BadgeSustitucion
-import com.example.ui.theme.BadgeVacante
+import com.example.data.pdf.CoverageStatus
+import com.example.data.pdf.PlazaPersistenceAnalyzer
+import com.example.data.pdf.PlazaPersistenceMetric
+import com.example.data.pdf.SchoolPersistenceSummary
+import com.example.ui.theme.indeterminadaColor
+import com.example.ui.theme.sustitucionColor
+import com.example.ui.theme.vacanteColor
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -58,9 +62,10 @@ fun ColegioHistorySheet(
     colegio: ColegioSummary,
     plazas: List<PlazaConCentro>,
     centroEntity: CentroEntity?,
+    persistenceSummary: SchoolPersistenceSummary? = null,
+    persistenceMetricsByKey: Map<String, PlazaPersistenceMetric> = emptyMap(),
     onDismiss: () -> Unit,
     onOpenMap: (CentroEntity) -> Unit,
-    onEditLocation: (CentroEntity) -> Unit,
     onOpenPdfForConv: (Long) -> Unit
 ) {
     val context = LocalContext.current
@@ -90,11 +95,6 @@ fun ColegioHistorySheet(
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary
                 )
-                if (colegio.geoSource != "PENDIENTE") {
-                    StatusPill(label = colegio.geoSource.replace("_", " "), color = BadgeVacante)
-                } else {
-                    StatusPill(label = "Sin coords", color = BadgeSustitucion)
-                }
             }
 
             Text(
@@ -133,10 +133,46 @@ fun ColegioHistorySheet(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                StatusPill(label = "${colegio.totalOfertadas} ofertadas", color = MaterialTheme.colorScheme.primary)
-                StatusPill(label = "${colegio.vacantes} vacantes", color = BadgeVacante)
-                StatusPill(label = "${colegio.sustitucionesDeterminadas} sust. det.", color = BadgeSustitucion)
-                StatusPill(label = "${colegio.sustitucionesIndeterminadas} sust. indet.", color = Color(0xFFA8325D))
+                if (colegio.totalOfertadas > 0) {
+                    StatusPill(label = "${colegio.totalOfertadas} ofertadas", color = MaterialTheme.colorScheme.primary)
+                    StatusPill(label = "${colegio.vacantes} vacantes", color = vacanteColor())
+                    StatusPill(label = "${colegio.sustitucionesDeterminadas} sust. det.", color = sustitucionColor())
+                    StatusPill(label = "${colegio.sustitucionesIndeterminadas} sust. indet.", color = indeterminadaColor())
+                } else {
+                    StatusPill(label = "Centro público · Sin plazas ofertadas aún", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+
+            if (sortedPlazas.isNotEmpty() && persistenceSummary != null && persistenceSummary.plazasUnicas > 0) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (persistenceSummary.cubiertasInmediatas > 0) {
+                        StatusPill(
+                            label = "${persistenceSummary.cubiertasInmediatas} cubiertas en 1.ª",
+                            color = vacanteColor()
+                        )
+                    }
+                    if (persistenceSummary.reiteradasSinCubrir > 0) {
+                        StatusPill(
+                            label = "${persistenceSummary.reiteradasSinCubrir} repetidas sin cubrir",
+                            color = sustitucionColor()
+                        )
+                    }
+                    if (persistenceSummary.cubiertasTrasReiteracion > 0) {
+                        StatusPill(
+                            label = "${persistenceSummary.cubiertasTrasReiteracion} cubiertas tras repetir",
+                            color = indeterminadaColor()
+                        )
+                    }
+                    if (persistenceSummary.desiertasEnResolucion > 0) {
+                        StatusPill(
+                            label = "${persistenceSummary.desiertasEnResolucion} sin adjudicar",
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
             }
 
             val effCentro = centroEntity ?: CentroEntity(
@@ -152,31 +188,16 @@ fun ColegioHistorySheet(
                 geoSource = colegio.geoSource
             )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (effCentro.latitud != null && effCentro.longitud != null) {
-                    FilledTonalButton(
-                        onClick = { onOpenMap(effCentro) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                    ) {
-                        Icon(Icons.Outlined.Map, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Ver en mapa")
-                    }
-                }
-                OutlinedButton(
-                    onClick = { onEditLocation(effCentro) },
+            if (effCentro.latitud != null && effCentro.longitud != null) {
+                FilledTonalButton(
+                    onClick = { onOpenMap(effCentro) },
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth()
                         .height(48.dp)
                 ) {
-                    Icon(Icons.Outlined.EditLocationAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Outlined.Map, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Ubicación")
+                    Text("Ver en mapa")
                 }
             }
 
@@ -229,6 +250,14 @@ fun ColegioHistorySheet(
                 text = "Historial de plazas ofertadas (${sortedPlazas.size})",
                 style = MaterialTheme.typography.titleMedium
             )
+
+            if (sortedPlazas.isEmpty()) {
+                Text(
+                    text = "Todavía no han salido plazas en las convocatorias cargadas para este centro público.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
             sortedPlazas.forEach { item ->
                 val p = item.plaza
@@ -285,7 +314,26 @@ fun ColegioHistorySheet(
                                 StatusPill(label = p.reqLing, color = MaterialTheme.colorScheme.secondary)
                             }
                             if (p.itinerante) {
-                                StatusPill(label = "Itinerante", color = BadgeSustitucion)
+                                StatusPill(label = "Itinerante", color = sustitucionColor())
+                            }
+                            val pKey = PlazaPersistenceAnalyzer.plazaKeyFor(
+                                p.centroCodigo,
+                                p.lloc,
+                                p.especialidadCodigo
+                            )
+                            val pMetric = persistenceMetricsByKey[pKey]
+                            if (pMetric != null) {
+                                val badgeColor = when {
+                                    pMetric.confirmadaPorResolucion -> vacanteColor()
+                                    pMetric.estadoCobertura == CoverageStatus.REITERADA_NO_CUBIERTA -> sustitucionColor()
+                                    pMetric.estadoCobertura == CoverageStatus.QUEDO_DESIERTA -> MaterialTheme.colorScheme.error
+                                    pMetric.esNuevaRespectoAOtraDelCentro -> MaterialTheme.colorScheme.primary
+                                    else -> indeterminadaColor()
+                                }
+                                StatusPill(
+                                    label = PlazaPersistenceAnalyzer.detectSchoolTransitionNote(pMetric),
+                                    color = badgeColor
+                                )
                             }
                         }
                         if (p.observaciones.isNotBlank()) {

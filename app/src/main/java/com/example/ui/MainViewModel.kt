@@ -13,8 +13,13 @@ import com.example.ai.GeminiTtsPlayer
 import com.example.ai.PlazaAiAssistant
 import com.example.ai.PlazaDataContextBuilder
 import com.example.ai.TtsPlaybackResult
+import com.example.data.MemoryPdfParseResult
 import com.example.data.SyncCheckOutcome
 import com.example.data.backup.BackupValidationResult
+import com.example.data.cloud.CloudHistoryData
+import com.example.data.cloud.CloudLiveStatus
+import com.example.data.cloud.CloudUploadResult
+import com.example.data.cloud.friendlyFirestoreMessage
 import com.example.data.db.CentroEntity
 import com.example.data.db.CheckLogEntity
 import com.example.data.db.ConvocatoriaEntity
@@ -22,9 +27,12 @@ import com.example.data.db.EspecialidadEquivalenciaEntity
 import com.example.data.db.FestivoEntity
 import com.example.data.db.NotificationLogEntity
 import com.example.data.db.PlazaConCentro
+import com.example.data.db.PlazaEntity
 import com.example.data.geo.BarrioPolygon
+import com.example.data.holidays.MadridTime
 import com.example.data.holidays.WindowCheckResult
 import android.content.Intent
+import com.example.data.TrimPdfOpenResult
 import com.example.data.model.AppPreferences
 import com.example.data.model.ColegioSummary
 import com.example.data.model.GlobalSpecialtyScope
@@ -33,11 +41,15 @@ import com.example.data.model.PlazaFilter
 import com.example.data.model.PlazaTypes
 import com.example.data.model.StorageUsageSummary
 import com.example.data.pdf.PlazaFilterEngine
+import com.example.data.pdf.PlazaPersistenceAnalyzer
+import com.example.data.pdf.PlazaPersistenceMetric
 import com.example.data.pdf.StatsCalculator
 import com.example.data.update.AppUpdater
 import com.example.data.update.UpdateCheckResult
 import com.example.data.update.UpdateUiState
 import com.example.monitor.MonitoringScheduler
+import com.example.ui.components.TrimmedPdfViewerState
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -61,8 +73,10 @@ data class MainUiState(
     val preferences: AppPreferences = AppPreferences(),
     val convocatorias: List<ConvocatoriaEntity> = emptyList(),
     val allPlazas: List<PlazaConCentro> = emptyList(),
+    val adjudicatedPlazas: List<PlazaConCentro> = emptyList(),
     val scopedPlazas: List<PlazaConCentro> = emptyList(),
     val filteredPlazas: List<PlazaConCentro> = emptyList(),
+    val persistenceMetricsByKey: Map<String, PlazaPersistenceMetric> = emptyMap(),
     val centros: List<CentroEntity> = emptyList(),
     val colegios: List<ColegioSummary> = emptyList(),
     val historicoInitialTab: Int = 0,
@@ -88,7 +102,10 @@ data class MainUiState(
     val focusCentroOnMap: CentroEntity? = null,
     val storageUsage: StorageUsageSummary = StorageUsageSummary(),
     val aiState: AiQueryUiState = AiQueryUiState.Idle,
-    val updateState: UpdateUiState = UpdateUiState.Idle
+    val updateState: UpdateUiState = UpdateUiState.Idle,
+    val cloudLiveStatus: CloudLiveStatus = CloudLiveStatus.SignedOut,
+    val cloudUserEmail: String? = null,
+    val trimmedPdfViewerState: TrimmedPdfViewerState = TrimmedPdfViewerState.Hidden
 )
 
 private data class LocalOverlays(
@@ -100,6 +117,7 @@ private data class LocalOverlays(
     val geoSyncProgress: String? = null,
     val isProcessingPdf: Boolean = false,
     val storageUsage: StorageUsageSummary = StorageUsageSummary(),
+    val cachedTrimmedBySha: Map<String, Pair<String, Long>> = emptyMap(),
     val statusMessage: String? = null,
     val pendingBackupPreview: BackupValidationResult.Valid? = null,
     val selectedPlaza: PlazaConCentro? = null,
@@ -111,7 +129,12 @@ private data class LocalOverlays(
     val nextWindowLabel: String = "Calculando…",
     val updatedThroughYear: Int = 2027,
     val aiState: AiQueryUiState = AiQueryUiState.Idle,
-    val updateState: UpdateUiState = UpdateUiState.Idle
+    val updateState: UpdateUiState = UpdateUiState.Idle,
+    val cloudLiveStatus: CloudLiveStatus = CloudLiveStatus.SignedOut,
+    val cloudLiveHistory: CloudHistoryData? = null,
+    val cloudUserEmail: String? = null,
+    val temporarySessionHistory: CloudHistoryData? = null,
+    val trimmedPdfViewerState: TrimmedPdfViewerState = TrimmedPdfViewerState.Hidden
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -124,16 +147,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var autoGeoSyncAttempted = false
     private var autoUpdateCheckAttempted = false
     private var lastAutoUpdateCheckMs = 0L
+    private var uploadParsedToFirestore: (suspend (MemoryPdfParseResult.Parsed) -> Result<CloudUploadResult>)? = null
 
     private val overlays = MutableStateFlow(LocalOverlays())
 
     private val dbFlowA = combine(
         container.prefs.preferences,
-        db.convocatoriaDao().observeAll(),
-        db.plazaDao().observeVisibleWithCentro(),
         db.centroDao().observeAll()
-    ) { prefs, convs, plazas, centros ->
-        Quad(prefs, convs, plazas, centros)
+    ) { prefs, centros ->
+        Pair(prefs, centros)
     }
 
     private val dbFlowB = combine(
@@ -146,25 +168,95 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     val uiState: StateFlow<MainUiState> = combine(dbFlowA, dbFlowB, overlays) { a, b, ov ->
-        val latestDate = a.second.firstOrNull { it.isActiveVersion }?.fechaAdjudicacion
-        val scopeGroup = a.first.globalSpecialtyScope.groupName
-        val scopedPlazas = if (scopeGroup == null) {
-            a.third
-        } else {
-            a.third.filter { it.plaza.especialidadGrupo == scopeGroup }
+        val (prefs, geoCentros) = a
+        val geoByCode = geoCentros.associateBy { it.codigo }
+        val activeHistory = ov.cloudLiveHistory ?: ov.temporarySessionHistory
+        val liveConvs = activeHistory?.convocatorias.orEmpty().map { conv ->
+            if (conv.pdfLocalPath.isNotBlank() && File(conv.pdfLocalPath).exists()) {
+                conv
+            } else {
+                val cleanSha = conv.pdfSha256.lowercase().replace(Regex("[^a-z0-9]"), "")
+                val cached = ov.cachedTrimmedBySha[cleanSha.take(12)]
+                    ?: ov.cachedTrimmedBySha[cleanSha.take(10)]
+                if (cached != null) {
+                    conv.copy(pdfLocalPath = cached.first, pdfFileSize = cached.second)
+                } else {
+                    conv
+                }
+            }
         }
+        val mergedPlazas = activeHistory?.plazas.orEmpty().map { item ->
+            val geoCentro = geoByCode[item.plaza.centroCodigo]
+            val mergedCentro = when {
+                geoCentro != null && item.centro != null -> item.centro.copy(
+                    latitud = geoCentro.latitud ?: item.centro.latitud,
+                    longitud = geoCentro.longitud ?: item.centro.longitud,
+                    geoSource = if (geoCentro.latitud != null && geoCentro.longitud != null) geoCentro.geoSource else item.centro.geoSource,
+                    geoLockedByUser = geoCentro.geoLockedByUser,
+                    barrioValencia = geoCentro.barrioValencia ?: item.centro.barrioValencia,
+                    distritoValencia = geoCentro.distritoValencia ?: item.centro.distritoValencia,
+                    barrioSource = geoCentro.barrioSource
+                )
+                geoCentro != null -> geoCentro
+                else -> item.centro
+            }
+            item.copy(centro = mergedCentro)
+        }
+        val mergedCentros = activeHistory?.centros.orEmpty().map { c ->
+            val geoCentro = geoByCode[c.codigo]
+            if (geoCentro != null) {
+                c.copy(
+                    latitud = geoCentro.latitud ?: c.latitud,
+                    longitud = geoCentro.longitud ?: c.longitud,
+                    geoSource = if (geoCentro.latitud != null && geoCentro.longitud != null) geoCentro.geoSource else c.geoSource,
+                    geoLockedByUser = geoCentro.geoLockedByUser,
+                    barrioValencia = geoCentro.barrioValencia ?: c.barrioValencia,
+                    distritoValencia = geoCentro.distritoValencia ?: c.distritoValencia,
+                    barrioSource = geoCentro.barrioSource
+                )
+            } else {
+                c
+            }
+        }
+
+        // Strict separation: UI offered lists & KPI counts NEVER double-count ADJUDICACION_MAESTROS rows
+        val offeredPlazasAll = mergedPlazas.filter { it.plaza.situacionPlaza != "ADJUDICADA" }
+        val adjudicatedPlazasAll = mergedPlazas.filter { it.plaza.situacionPlaza == "ADJUDICADA" }
+
+        val latestDate = liveConvs.firstOrNull {
+            it.isActiveVersion && it.tipoDocumento != "ADJUDICACION_MAESTROS" && it.tipoDocumento != "ANEXO_ADJUDICACION"
+        }?.fechaAdjudicacion ?: liveConvs.firstOrNull { it.isActiveVersion }?.fechaAdjudicacion
+
+        val scopeGroup = prefs.globalSpecialtyScope.groupName
+        val scopedPlazas = if (scopeGroup == null) {
+            offeredPlazasAll
+        } else {
+            offeredPlazasAll.filter { it.plaza.especialidadGrupo == scopeGroup }
+        }
+        val scopedMixedForPersistence = if (scopeGroup == null) {
+            mergedPlazas
+        } else {
+            mergedPlazas.filter { it.plaza.especialidadGrupo == scopeGroup }
+        }
+        val persistenceMetricsByKey = PlazaPersistenceAnalyzer.analyzeWithConvocatorias(
+            allPlazas = scopedMixedForPersistence,
+            convocatorias = liveConvs
+        ).associateBy { it.plazaKey }
+
         val filtered = PlazaFilterEngine.filterAndSort(scopedPlazas, ov.filter, latestDate)
         val summary = StatsCalculator.calculate(filtered)
-        val colegios = buildColegioSummaries(scopedPlazas, a.fourth)
+        val colegios = buildColegioSummaries(scopedPlazas, mergedCentros)
 
         MainUiState(
             activeTab = ov.activeTab,
-            preferences = a.first,
-            convocatorias = a.second,
-            allPlazas = a.third,
+            preferences = prefs,
+            convocatorias = liveConvs,
+            allPlazas = offeredPlazasAll,
+            adjudicatedPlazas = adjudicatedPlazasAll,
             scopedPlazas = scopedPlazas,
             filteredPlazas = filtered,
-            centros = a.fourth,
+            persistenceMetricsByKey = persistenceMetricsByKey,
+            centros = mergedCentros,
             colegios = colegios,
             historicoInitialTab = ov.historicoInitialTab,
             barriosPolygons = ov.barriosPolygons,
@@ -189,7 +281,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             focusCentroOnMap = ov.focusCentroOnMap,
             storageUsage = ov.storageUsage,
             aiState = ov.aiState,
-            updateState = ov.updateState
+            updateState = ov.updateState,
+            cloudLiveStatus = ov.cloudLiveStatus,
+            cloudUserEmail = ov.cloudUserEmail,
+            trimmedPdfViewerState = ov.trimmedPdfViewerState
         )
     }.stateIn(
         scope = viewModelScope,
@@ -203,21 +298,139 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshStorageUsage()
     }
 
+    fun setUploadParsedCallback(
+        callback: (suspend (MemoryPdfParseResult.Parsed) -> Result<CloudUploadResult>)?
+    ) {
+        uploadParsedToFirestore = callback
+    }
+
+    fun updateCloudLiveState(
+        status: CloudLiveStatus,
+        history: CloudHistoryData?,
+        userEmail: String?
+    ) {
+        overlays.update {
+            it.copy(
+                cloudLiveStatus = status,
+                cloudLiveHistory = history,
+                cloudUserEmail = userEmail,
+                temporarySessionHistory = if (history != null) null else it.temporarySessionHistory
+            )
+        }
+    }
+
+    private fun parsedToMemoryHistory(parsed: MemoryPdfParseResult.Parsed): CloudHistoryData {
+        val convId = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        val conv = ConvocatoriaEntity(
+            id = convId,
+            fechaAdjudicacion = parsed.fechaAdjudicacion,
+            fechaDocumento = parsed.fechaDocumento.ifBlank { parsed.fechaAdjudicacion },
+            titulo = parsed.titulo.ifBlank { "Adjudicación continua ${parsed.fechaAdjudicacion}" },
+            pdfUrl = parsed.pdfUrl,
+            pdfSha256 = parsed.sha256,
+            pdfLocalPath = "",
+            pdfFileSize = 0L,
+            pdfPageCount = parsed.pageCount,
+            versionNumber = 1,
+            isActiveVersion = true,
+            source = parsed.source,
+            detectedAtMillis = now,
+            processedAtMillis = now,
+            estado = "EN_MEMORIA",
+            totalRowsInPdf = parsed.totalRowsDetected,
+            matchingRowsExtracted = parsed.plazas.size,
+            etag = parsed.etag,
+            lastModifiedHeader = parsed.lastModifiedHeader
+        )
+        val centrosMap = LinkedHashMap<String, CentroEntity>()
+        val plazas = parsed.plazas.mapIndexed { idx, p ->
+            val code = p.centroCodigo.ifBlank { p.centroNombre }
+            val centro = if (code.isNotBlank()) {
+                centrosMap.getOrPut(code) {
+                    CentroEntity(
+                        codigo = code,
+                        nombre = p.centroNombre.ifBlank { code },
+                        localidad = p.localidad,
+                        pedania = p.pedania,
+                        provincia = p.provincia
+                    )
+                }
+            } else {
+                null
+            }
+            PlazaConCentro(
+                plaza = PlazaEntity(
+                    id = idx + 1L,
+                    convocatoriaId = convId,
+                    dedupKey = p.dedupKey,
+                    especialidadGrupo = p.especialidadGrupo,
+                    especialidadCodigo = p.especialidadCodigo,
+                    especialidadNombre = p.especialidadNombre,
+                    cuerpo = p.cuerpo,
+                    provincia = p.provincia,
+                    localidad = p.localidad,
+                    pedania = p.pedania,
+                    centroCodigo = p.centroCodigo,
+                    centroNombre = p.centroNombre,
+                    lloc = p.lloc,
+                    horasRaw = p.horasRaw,
+                    horas = p.horas,
+                    horasInferidaCompleta = p.horasInferidaCompleta,
+                    reqLing = p.reqLing,
+                    itinerante = p.itinerante,
+                    itineranteDetalleJson = p.itineranteJson(),
+                    observaciones = p.observaciones,
+                    tipoPlaza = p.tipoPlaza,
+                    esSustitucionConfirmada = p.esSustitucionConfirmada,
+                    pdfPage = p.pdfPage,
+                    pdfRowNumber = p.pdfRowNumber,
+                    fechaAdjudicacion = p.fechaAdjudicacion,
+                    isVisible = true
+                ),
+                centro = centro
+            )
+        }
+        return CloudHistoryData(
+            convocatorias = listOf(conv),
+            plazas = plazas,
+            centros = centrosMap.values.toList()
+        )
+    }
+
     private fun buildColegioSummaries(
         plazas: List<PlazaConCentro>,
         centros: List<CentroEntity>
     ): List<ColegioSummary> {
         val centrosByCode = centros.associateBy { it.codigo }
         val grouped = plazas.groupBy { it.plaza.centroCodigo.ifBlank { it.plaza.centroNombre } }
-        return grouped.map { (code, items) ->
-            val first = items.first().plaza
-            val c = centrosByCode[first.centroCodigo] ?: items.first().centro
+        val allCodes = LinkedHashSet<String>(grouped.size + centros.size).apply {
+            addAll(grouped.keys)
+            addAll(centros.map { it.codigo })
+        }
+        return allCodes.mapNotNull { code ->
+            val items = grouped[code].orEmpty()
+            val first = items.firstOrNull()?.plaza
+            val c = centrosByCode[first?.centroCodigo ?: code] ?: items.firstOrNull()?.centro
+            if (first == null && c == null) return@mapNotNull null
             ColegioSummary(
-                codigo = first.centroCodigo.ifBlank { code },
-                nombre = (c?.nombre?.ifBlank { first.centroNombre }) ?: first.centroNombre,
-                localidad = (c?.localidad?.ifBlank { first.localidad }) ?: first.localidad,
-                pedania = first.pedania.ifBlank { c?.pedania.orEmpty() },
-                provincia = (c?.provincia?.ifBlank { first.provincia }) ?: first.provincia,
+                codigo = first?.centroCodigo?.ifBlank { code } ?: c!!.codigo,
+                nombre = when {
+                    c != null && c.nombre.isNotBlank() -> c.nombre
+                    first != null -> first.centroNombre
+                    else -> code
+                },
+                localidad = when {
+                    c != null && c.localidad.isNotBlank() -> c.localidad
+                    first != null -> first.localidad
+                    else -> ""
+                },
+                pedania = first?.pedania?.ifBlank { c?.pedania.orEmpty() } ?: c?.pedania.orEmpty(),
+                provincia = when {
+                    c != null && c.provincia.isNotBlank() -> c.provincia
+                    first != null -> first.provincia
+                    else -> ""
+                },
                 barrioValencia = c?.barrioValencia,
                 distritoValencia = c?.distritoValencia,
                 latitud = c?.latitud,
@@ -253,9 +466,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (tab == AppTab.AJUSTES) {
             refreshStorageUsage()
         }
-        if (tab == AppTab.MAPA && !autoGeoSyncAttempted) {
+        if ((tab == AppTab.MAPA || tab == AppTab.HISTORICO) && !autoGeoSyncAttempted) {
             val missingAny = uiState.value.centros.any { it.latitud == null || it.longitud == null }
-            if (missingAny && uiState.value.centros.isNotEmpty()) {
+            if (uiState.value.centros.size < 500 || missingAny) {
                 autoGeoSyncAttempted = true
                 syncGeoCatalogs()
             }
@@ -271,7 +484,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openPdfArchive() {
-        overlays.update { it.copy(activeTab = AppTab.HISTORICO, historicoInitialTab = 1) }
+        overlays.update { it.copy(activeTab = AppTab.HISTORICO, historicoInitialTab = 2) }
     }
 
     fun setHistoricoTab(tabIndex: Int) {
@@ -328,13 +541,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val contextSnapshot = withContext(Dispatchers.Default) {
                 val activeScope = snap.preferences.globalSpecialtyScope
                 val basePlazas = if (activeScope == GlobalSpecialtyScope.TODAS) snap.allPlazas else snap.scopedPlazas
+                val baseMixed = basePlazas + if (activeScope == GlobalSpecialtyScope.TODAS) {
+                    snap.adjudicatedPlazas
+                } else {
+                    snap.adjudicatedPlazas.filter { it.plaza.especialidadGrupo == activeScope.groupName }
+                }
                 "FILTRO_GLOBAL_APP_ACTIVO: ${activeScope.fullLabel}\n" +
                     PlazaDataContextBuilder.buildContextSnapshot(
                         question = question,
                         convocatorias = snap.convocatorias,
                         allPlazas = basePlazas,
                         colegios = snap.colegios,
-                        centros = snap.centros
+                        centros = snap.centros,
+                        allMixedForPersistence = baseMixed
                     )
             }
             val result = aiAssistant.ask(question, contextSnapshot)
@@ -384,7 +603,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         allPlazas = snap.allPlazas,
                         colegios = snap.colegios,
                         centros = snap.centros,
-                        forDocument = true
+                        forDocument = true,
+                        allMixedForPersistence = snap.allPlazas + snap.adjudicatedPlazas
                     )
             }
             val result = aiAssistant.generateDocument(request, contextSnapshot)
@@ -607,21 +827,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (overlays.value.isCheckingWeb) return
         overlays.update { it.copy(isCheckingWeb = true) }
         viewModelScope.launch {
-            val outcome = repo.checkOfficialWebsite(trigger = "MANUAL", bypassSchedule = true)
-            val msg = when (outcome) {
-                is SyncCheckOutcome.NewPublication ->
-                    "Nueva publicación guardada: ${outcome.addedPlazas} plazas de las 4 especialidades."
-                is SyncCheckOutcome.UpdatedPublication ->
-                    "PDF actualizado: +${outcome.added} nuevas, ${outcome.modified} modificadas, ${outcome.removed} retiradas."
-                is SyncCheckOutcome.NoChanges -> outcome.message
-                is SyncCheckOutcome.Skipped -> outcome.reason
-                is SyncCheckOutcome.Error -> outcome.message
+            val activeHistory = overlays.value.cloudLiveHistory ?: overlays.value.temporarySessionHistory
+            val existingShas = activeHistory?.convocatorias?.map { it.pdfSha256 }?.toSet().orEmpty()
+            val latestConv = activeHistory?.convocatorias?.firstOrNull { it.isActiveVersion }
+            val result = repo.fetchAndParseOfficialPdf(
+                existingShas = existingShas,
+                latestPdfUrl = latestConv?.pdfUrl,
+                latestEtag = latestConv?.etag,
+                latestLastMod = latestConv?.lastModifiedHeader,
+                latestDisplayDate = latestConv?.let { MadridTime.formatDisplayDate(it.fechaAdjudicacion) }
+            )
+            val msg = when (result) {
+                is MemoryPdfParseResult.NoChanges -> result.message
+                is MemoryPdfParseResult.Error -> result.message
+                is MemoryPdfParseResult.Parsed -> {
+                    val uploader = uploadParsedToFirestore
+                    if (uploader != null) {
+                        val uploadRes = uploader.invoke(result)
+                        uploadRes.fold(
+                            onSuccess = { summary ->
+                                container.prefs.update { it.copy(lastPublishedDateIso = MadridTime.todayIso()) }
+                                summary.message
+                            },
+                            onFailure = { err ->
+                                "Leído en memoria (${result.plazas.size} plazas), pero falló subir a Firestore: ${friendlyFirestoreMessage(err)}"
+                            }
+                        )
+                    } else {
+                        overlays.update { it.copy(temporarySessionHistory = parsedToMemoryHistory(result)) }
+                        "Leídas ${result.plazas.size} plazas solo en memoria (no guardado en el móvil). Inicia sesión con Google para guardarlas en Firestore."
+                    }
+                }
             }
             overlays.update { it.copy(isCheckingWeb = false, statusMessage = msg) }
             refreshStorageUsage()
-            if (outcome is SyncCheckOutcome.NewPublication || outcome is SyncCheckOutcome.UpdatedPublication) {
-                syncGeoCatalogs()
-            }
             refreshScheduleStatus()
         }
     }
@@ -630,43 +869,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (overlays.value.isProcessingPdf) return
         overlays.update { it.copy(isProcessingPdf = true) }
         viewModelScope.launch {
-            val outcome = repo.importPdfFromUri(uri)
-            val msg = when (outcome) {
-                is SyncCheckOutcome.NewPublication ->
-                    "PDF importado: ${outcome.addedPlazas} plazas (120, 121, 128, 153, 156)."
-                is SyncCheckOutcome.UpdatedPublication ->
-                    "Versión importada: +${outcome.added} nuevas, ${outcome.modified} modificadas."
-                is SyncCheckOutcome.NoChanges -> outcome.message
-                is SyncCheckOutcome.Skipped -> outcome.reason
-                is SyncCheckOutcome.Error -> outcome.message
+            val activeHistory = overlays.value.cloudLiveHistory ?: overlays.value.temporarySessionHistory
+            val existingShas = activeHistory?.convocatorias?.map { it.pdfSha256 }?.toSet().orEmpty()
+            val result = repo.parsePdfFromUri(uri, existingShas = existingShas)
+            val msg = when (result) {
+                is MemoryPdfParseResult.NoChanges -> result.message
+                is MemoryPdfParseResult.Error -> result.message
+                is MemoryPdfParseResult.Parsed -> {
+                    val uploader = uploadParsedToFirestore
+                    if (uploader != null) {
+                        val uploadRes = uploader.invoke(result)
+                        uploadRes.fold(
+                            onSuccess = { summary -> summary.message },
+                            onFailure = { err ->
+                                "PDF leído en memoria (${result.plazas.size} plazas), pero falló subir a Firestore: ${friendlyFirestoreMessage(err)}"
+                            }
+                        )
+                    } else {
+                        overlays.update { it.copy(temporarySessionHistory = parsedToMemoryHistory(result)) }
+                        "PDF leído en memoria: ${result.plazas.size} plazas (120, 121, 128, 153). Inicia sesión con Google para guardarlas en Firestore."
+                    }
+                }
             }
             overlays.update { it.copy(isProcessingPdf = false, statusMessage = msg) }
             refreshStorageUsage()
-            if (outcome is SyncCheckOutcome.NewPublication || outcome is SyncCheckOutcome.UpdatedPublication) {
-                syncGeoCatalogs()
-            }
         }
     }
 
     fun reprocessConvocatoria(convocatoriaId: Long) {
-        overlays.update { it.copy(isProcessingPdf = true) }
-        viewModelScope.launch {
-            val outcome = repo.reprocessConvocatoriaFromLocalPdf(convocatoriaId)
-            val msg = when (outcome) {
-                is SyncCheckOutcome.NewPublication ->
-                    "Reprocesado completado: ${outcome.addedPlazas} plazas (solo 120, 121, 128, 153, 156)."
-                is SyncCheckOutcome.Error -> outcome.message
-                else -> "Reprocesado completado."
-            }
-            overlays.update { it.copy(isProcessingPdf = false, statusMessage = msg) }
-            refreshStorageUsage()
+        overlays.update {
+            it.copy(
+                statusMessage = "Las convocatorias se leen directamente desde Firestore sin guardar PDFs en el móvil."
+            )
         }
     }
 
     fun refreshStorageUsage() {
         viewModelScope.launch {
             val usage = repo.getStorageUsage()
-            overlays.update { it.copy(storageUsage = usage) }
+            val trimmedMap = repo.listCachedTrimmedPdfInfo()
+            overlays.update { it.copy(storageUsage = usage, cachedTrimmedBySha = trimmedMap) }
         }
     }
 
@@ -697,26 +939,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openConvocatoriaPdfOrUrl(conv: ConvocatoriaEntity) {
-        val localPath = conv.pdfLocalPath.trim()
-        if (localPath.isNotEmpty() && java.io.File(localPath).exists()) {
-            openLocalPdf(localPath)
+        val snap = uiState.value
+        val existing = repo.getExistingTrimmedPdfFile(
+            fechaAdjudicacion = conv.fechaAdjudicacion,
+            sha256 = conv.pdfSha256,
+            explicitPath = conv.pdfLocalPath
+        )
+        if (existing == null) {
+            overlays.update {
+                it.copy(trimmedPdfViewerState = TrimmedPdfViewerState.Preparing(conv.titulo))
+            }
+        }
+        viewModelScope.launch {
+            val hintPages = (snap.allPlazas + snap.adjudicatedPlazas)
+                .filter { it.plaza.convocatoriaId == conv.id && it.plaza.pdfPage >= 1 }
+                .map { it.plaza.pdfPage }
+                .distinct()
+
+            when (val res = repo.prepareTrimmedPdfForConvocatoria(conv, hintPages)) {
+                is TrimPdfOpenResult.Ready -> {
+                    val usage = repo.getStorageUsage()
+                    val trimmedMap = repo.listCachedTrimmedPdfInfo()
+                    overlays.update { cur ->
+                        val cancelledByUser = existing == null && cur.trimmedPdfViewerState is TrimmedPdfViewerState.Hidden
+                        cur.copy(
+                            storageUsage = usage,
+                            cachedTrimmedBySha = trimmedMap,
+                            trimmedPdfViewerState = if (cancelledByUser) {
+                                TrimmedPdfViewerState.Hidden
+                            } else {
+                                TrimmedPdfViewerState.Ready(
+                                    file = res.file,
+                                    titulo = conv.titulo,
+                                    savedPageCount = res.savedPageCount,
+                                    totalSourcePages = res.totalSourcePages,
+                                    fromCache = res.fromCache
+                                )
+                            }
+                        )
+                    }
+                }
+                is TrimPdfOpenResult.Unavailable -> {
+                    overlays.update { cur ->
+                        cur.copy(
+                            trimmedPdfViewerState = TrimmedPdfViewerState.Hidden,
+                            statusMessage = res.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun closeTrimmedPdfViewer() {
+        overlays.update { it.copy(trimmedPdfViewerState = TrimmedPdfViewerState.Hidden) }
+    }
+
+    fun shareTrimmedPdfFile(file: File, title: String) {
+        if (!file.exists()) {
+            overlays.update { it.copy(statusMessage = "El PDF recortado ya no existe en el dispositivo.") }
             return
         }
-        val remoteUrl = conv.pdfUrl.trim()
-        if (remoteUrl.startsWith("https://", ignoreCase = true)) {
-            try {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(remoteUrl)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                app.startActivity(intent)
-            } catch (_: Exception) {
-                overlays.update { it.copy(statusMessage = "No se pudo abrir el enlace oficial del PDF.") }
-            }
-        } else {
-            overlays.update {
-                it.copy(statusMessage = "Este PDF se limpió del móvil para ahorrar espacio.")
-            }
+        try {
+            container.backupManager.shareFile(file, "application/pdf", "Compartir $title")
+        } catch (_: Exception) {
+            overlays.update { it.copy(statusMessage = "No se pudo compartir el PDF.") }
         }
+    }
+
+    fun openTrimmedPdfExternal(file: File) {
+        openLocalPdf(file.absolutePath)
     }
 
     fun shareLocalPdf(path: String, title: String) {

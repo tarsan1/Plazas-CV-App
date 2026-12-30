@@ -221,7 +221,7 @@ class PlazaAiAssistant {
             2) "spokenAnswer": una explicación HABLADA más humana, natural y cercana, como si se lo contaras en persona a un compañero docente en España. NO leas literalmente el resumen escrito ni enumeres símbolos o corchetes; explica la idea principal y los datos útiles de forma fluida en 2-4 frases.
             Basarás TODAS tus cifras, fechas, centros, barrios y observaciones EXCLUSIVAMENTE en el bloque DATOS_APP recibido.
             Si un dato no aparece o aún no hay convocatorias descargadas, dilo con honestidad y sugiere pulsar "Comprobar" o subir un PDF.
-            Nunca inventes plazas ni centros. Solo existen las especialidades de Maestros: 120 Infantil, 121 Inglés, 128 Primaria, 153 FPA - Maestros y 156 FPA Comunicación (Inglés).
+            Nunca inventes plazas ni centros. Solo existen las especialidades de Maestros: 120 Infantil, 121 Inglés, 128 Primaria y 153 FPA - Maestros.
             Respeta el bloque FILTRO_GLOBAL_APP_ACTIVO (p. ej. Solo Primaria, Solo Inglés, Solo Infantil, Solo FPA o Todo) al responder.
             Distingue siempre entre València ciudad (solo casco urbano) y los pueblos de la provincia de València.
             Distingue siempre entre VACANTE, SUSTITUCIÓN DETERMINADA y SUSTITUCIÓN INDETERMINADA.
@@ -239,7 +239,7 @@ class PlazaAiAssistant {
             1) Usa EXCLUSIVAMENTE los datos reales de DATOS_APP. NUNCA inventes centros, cifras, fechas, barrios ni observaciones.
             2) Respeta exactamente la diferencia entre VALÈNCIA CIUDAD (casco urbano) y los pueblos de la provincia de València.
             3) Distingue siempre entre VACANTE, SUSTITUCIÓN DETERMINADA y SUSTITUCIÓN INDETERMINADA.
-            4) Solo existen estas especialidades de Maestros en la app: 120 Infantil, 121 Inglés, 128 Primaria, 153 FPA - Maestros y 156 FPA Comunicación (Inglés).
+            4) Solo existen estas especialidades de Maestros en la app: 120 Infantil, 121 Inglés, 128 Primaria y 153 FPA - Maestros.
             5) Cuando el usuario pida un ranking (ej. colegios de València ciudad con más plazas de Primaria en los últimos 3 meses), usa directamente los bloques precalculados exactos de DATOS_APP para que los números cuadren al 100 %.
             6) Si no hay suficientes datos para la ventana o filtro pedido, dilo honestamente en "summary" y "footnote", y muestra los datos más cercanos disponibles si los hay (indicándolo claramente).
             7) Diseña la tabla con columnas compactas y claras (máx. 7 columnas) para que quede impecable en un PDF A4 vertical. Cada fila debe tener el mismo número de celdas que tableHeaders.

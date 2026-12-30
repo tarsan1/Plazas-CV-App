@@ -48,11 +48,13 @@ class AppUpdaterTest {
 
     @Test
     fun isNewerVersionComparesCodesAndSemverSegments() {
-        assertTrue(AppUpdater.isNewerVersion(remoteCode = 2, remoteName = "1.0", localCode = 1, localName = "1.0"))
+        assertFalse(AppUpdater.isNewerVersion(remoteCode = 2, remoteName = "1.0", localCode = 1, localName = "1.0"))
         assertFalse(AppUpdater.isNewerVersion(remoteCode = 1, remoteName = "1.0", localCode = 1, localName = "1.0"))
         assertTrue(AppUpdater.isNewerVersion(remoteCode = null, remoteName = "v1.1", localCode = 1, localName = "1.0"))
         assertTrue(AppUpdater.isNewerVersion(remoteCode = null, remoteName = "1.2.10", localCode = 1, localName = "1.2.2"))
         assertFalse(AppUpdater.isNewerVersion(remoteCode = null, remoteName = "v1.0.0", localCode = 1, localName = "1.0"))
+        assertTrue(AppUpdater.isNewerVersion(remoteCode = 5, remoteName = "", localCode = 3, localName = "1.2"))
+        assertFalse(AppUpdater.isNewerVersion(remoteCode = 3, remoteName = "", localCode = 3, localName = "1.2"))
     }
 
     @Test
@@ -126,6 +128,9 @@ class AppUpdaterTest {
     fun sequentialAutoIncrementedReleasesAreDetectedAsNewer() {
         assertTrue(AppUpdater.isNewerVersion(remoteCode = 1003, remoteName = "1.2", localCode = 2, localName = "1.1"))
         assertTrue(AppUpdater.isNewerVersion(remoteCode = 1004, remoteName = "1.3", localCode = 1003, localName = "1.2"))
+        assertTrue(AppUpdater.isNewerVersion(remoteCode = 1004, remoteName = "v1.3", localCode = 3, localName = "1.2"))
         assertFalse(AppUpdater.isNewerVersion(remoteCode = 1003, remoteName = "1.2", localCode = 1003, localName = "1.2"))
+        assertFalse(AppUpdater.isNewerVersion(remoteCode = 1003, remoteName = "v1.2", localCode = 3, localName = "1.2"))
+        assertFalse(AppUpdater.isNewerVersion(remoteCode = 2000, remoteName = "v1.1", localCode = 3, localName = "1.2"))
     }
 }

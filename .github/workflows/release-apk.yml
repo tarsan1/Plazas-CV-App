@@ -116,39 +116,15 @@ jobs:
               | grep -m1 -E "SHA1:|SHA-1:" | sed -E 's/.*SHA-?1:\s*//I' | tr -d '[:space:]'
           }
 
-          REPO_USED=false
           if [ -f debug.keystore.base64 ]; then
-            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore.repo
-            REPO_SHA=$(get_sha1 debug.keystore.repo)
-            REPO_SHA_HEX=$(printf '%s' "$REPO_SHA" | tr -d ':' | tr '[:upper:]' '[:lower:]')
-            if [ -n "$REPO_SHA_HEX" ] && [ -f app/google-services.json ] && grep -qi "$REPO_SHA_HEX" app/google-services.json; then
-              mv debug.keystore.repo debug.keystore
-              REPO_USED=true
-              echo "Usando debug.keystore.base64 del repositorio (SHA-1 $REPO_SHA coincide con google-services.json)."
-            else
-              rm -f debug.keystore.repo
-            fi
-          fi
-
-          if [ "$REPO_USED" = false ]; then
-            if [ -n "$KEYSTORE_SECRET" ]; then
-              printf '%s' "$KEYSTORE_SECRET" | tr -d '\r\n ' | base64 -d > debug.keystore
-              echo "Usando secret DEBUG_KEYSTORE_BASE64."
-            elif [ -f debug.keystore.base64 ]; then
-              tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
-              echo "Usando debug.keystore.base64 del repositorio."
-            else
-              echo "::warning::No se encontró DEBUG_KEYSTORE_BASE64 ni debug.keystore.base64; se generará una clave temporal."
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=ES"
-            fi
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
+            echo "Usando debug.keystore.base64 del repositorio."
+          elif [ -n "$KEYSTORE_SECRET" ]; then
+            printf '%s' "$KEYSTORE_SECRET" | tr -d '\r\n ' | base64 -d > debug.keystore
+            echo "Usando secret DEBUG_KEYSTORE_BASE64."
+          else
+            echo "::error::Falta debug.keystore.base64 en el repositorio."
+            exit 1
           fi
 
           ACTIVE_SHA=$(get_sha1 debug.keystore)

@@ -96,4 +96,36 @@ class AppUpdaterTest {
         assertEquals(2, info?.versionCode)
         assertEquals("Nueva función", info?.notes)
     }
+
+    @Test
+    fun extractLatestTagAndExpandedAssetsWorkWithoutApiRateLimit() {
+        val jsonTag = AppUpdater.extractLatestTagFromWebResponse(
+            body = """{"id": 123, "tag_name": "v1.2", "update_url": "/tarsan1/Plazas-CV-App/releases/tag/v1.2"}""",
+            finalUrl = "https://github.com/tarsan1/Plazas-CV-App/releases/tag/v1.2"
+        )
+        assertEquals("v1.2", jsonTag)
+
+        val urlTag = AppUpdater.extractLatestTagFromWebResponse(
+            body = "<html><body>Redirected</body></html>",
+            finalUrl = "https://github.com/tarsan1/Plazas-CV-App/releases/tag/v1.3"
+        )
+        assertEquals("v1.3", urlTag)
+
+        val html = """
+            <ul>
+              <li><a href="/tarsan1/Plazas-CV-App/releases/download/v1.2/PlazasDocentesCV-v1.2.apk">APK</a></li>
+            </ul>
+        """.trimIndent()
+        assertEquals(
+            "https://github.com/tarsan1/Plazas-CV-App/releases/download/v1.2/PlazasDocentesCV-v1.2.apk",
+            AppUpdater.extractApkUrlFromExpandedAssetsHtml(html)
+        )
+    }
+
+    @Test
+    fun sequentialAutoIncrementedReleasesAreDetectedAsNewer() {
+        assertTrue(AppUpdater.isNewerVersion(remoteCode = 1003, remoteName = "1.2", localCode = 2, localName = "1.1"))
+        assertTrue(AppUpdater.isNewerVersion(remoteCode = 1004, remoteName = "1.3", localCode = 1003, localName = "1.2"))
+        assertFalse(AppUpdater.isNewerVersion(remoteCode = 1003, remoteName = "1.2", localCode = 1003, localName = "1.2"))
+    }
 }

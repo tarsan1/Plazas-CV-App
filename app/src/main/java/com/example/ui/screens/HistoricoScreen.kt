@@ -68,7 +68,8 @@ import java.util.Locale
 fun HistoricoScreen(
     state: MainUiState,
     onSelectTab: (Int) -> Unit = {},
-    onOpenLocalPdf: (String) -> Unit,
+    onOpenLocalPdf: (String) -> Unit = {},
+    onOpenConvocatoriaPdf: (ConvocatoriaEntity) -> Unit = { onOpenLocalPdf(it.pdfLocalPath) },
     onShareLocalPdf: (String, String) -> Unit = { _, _ -> },
     onReprocess: (Long) -> Unit,
     onSelectColegio: (String) -> Unit = {},
@@ -318,17 +319,17 @@ fun HistoricoScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text(
-                                text = "Archivo completo de PDFs publicados",
+                                text = "Archivo de convocatorias publicadas",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "${state.convocatorias.size} documentos · $totalSavedPages hojas guardadas · ${formatFileSize(totalSavedBytes)}",
+                                text = "${state.convocatorias.size} documentos · $totalSavedPages hojas guardadas · ${formatFileSize(totalSavedBytes)} en móvil",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
                             Text(
-                                text = "Cada PDF se recorta automáticamente para guardar SOLO las hojas con plazas de Primaria, Infantil, Inglés o FPA (120, 121, 128, 153, 156).",
+                                text = "Las convocatorias procesadas en GitHub se guardan en texto ligero sin ocupar PDFs en tu móvil. Los PDFs locales solo conservan las hojas útiles.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -372,7 +373,7 @@ fun HistoricoScreen(
                         PdfArchiveCard(
                             conv = conv,
                             byGroup = byGroup,
-                            onOpen = { onOpenLocalPdf(conv.pdfLocalPath) },
+                            onOpen = { onOpenConvocatoriaPdf(conv) },
                             onShare = { onShareLocalPdf(conv.pdfLocalPath, conv.titulo) },
                             onReprocess = { onReprocess(conv.id) }
                         )
@@ -395,6 +396,7 @@ private fun PdfArchiveCard(
     val sourceLabel = when (conv.source) {
         "WEB_AUTO" -> "Web auto"
         "WEB_MANUAL" -> "Web manual"
+        "GITHUB_ARCHIVE" -> "Nube GitHub (0 MB PDF)"
         "IMPORT_LOCAL" -> "Importado"
         else -> conv.source
     }
@@ -437,8 +439,13 @@ private fun PdfArchiveCard(
                 )
             }
 
+            val sizeSummary = if (conv.pdfLocalPath.isNotBlank() && conv.pdfFileSize > 0L) {
+                "${conv.pdfPageCount} hojas · ${formatFileSize(conv.pdfFileSize)} en móvil"
+            } else {
+                "${conv.pdfPageCount} hojas · Solo datos (0 MB PDF)"
+            }
             Text(
-                "Doc.: ${MadridTime.formatDisplayDate(conv.fechaDocumento)} · $sourceLabel · ${conv.pdfPageCount} hojas útiles · ${formatFileSize(conv.pdfFileSize)}",
+                "Doc.: ${MadridTime.formatDisplayDate(conv.fechaDocumento)} · $sourceLabel · $sizeSummary",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -473,7 +480,9 @@ private fun PdfArchiveCard(
                 )
             }
 
-            if (conv.pdfLocalPath.isNotBlank()) {
+            val hasLocal = conv.pdfLocalPath.isNotBlank()
+            val hasRemoteUrl = conv.pdfUrl.startsWith("https://", ignoreCase = true)
+            if (hasLocal || hasRemoteUrl) {
                 Spacer(modifier = Modifier.height(2.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilledTonalButton(
@@ -482,23 +491,25 @@ private fun PdfArchiveCard(
                     ) {
                         Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Abrir PDF")
+                        Text(if (hasLocal) "Abrir PDF" else "Abrir PDF web")
                     }
-                    OutlinedButton(
-                        onClick = onShare,
-                        modifier = Modifier.height(48.dp)
-                    ) {
-                        Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Compartir")
-                    }
-                    OutlinedButton(
-                        onClick = onReprocess,
-                        modifier = Modifier.height(48.dp)
-                    ) {
-                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Reprocesar")
+                    if (hasLocal) {
+                        OutlinedButton(
+                            onClick = onShare,
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Compartir")
+                        }
+                        OutlinedButton(
+                            onClick = onReprocess,
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Reprocesar")
+                        }
                     }
                 }
             }

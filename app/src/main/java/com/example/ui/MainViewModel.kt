@@ -24,12 +24,14 @@ import com.example.data.db.NotificationLogEntity
 import com.example.data.db.PlazaConCentro
 import com.example.data.geo.BarrioPolygon
 import com.example.data.holidays.WindowCheckResult
+import android.content.Intent
 import com.example.data.model.AppPreferences
 import com.example.data.model.ColegioSummary
 import com.example.data.model.GlobalSpecialtyScope
 import com.example.data.model.HistoricalSummary
 import com.example.data.model.PlazaFilter
 import com.example.data.model.PlazaTypes
+import com.example.data.model.StorageUsageSummary
 import com.example.data.pdf.PlazaFilterEngine
 import com.example.data.pdf.StatsCalculator
 import com.example.data.update.AppUpdater
@@ -84,6 +86,7 @@ data class MainUiState(
     val selectedCentro: CentroEntity? = null,
     val selectedColegioCodigo: String? = null,
     val focusCentroOnMap: CentroEntity? = null,
+    val storageUsage: StorageUsageSummary = StorageUsageSummary(),
     val aiState: AiQueryUiState = AiQueryUiState.Idle,
     val updateState: UpdateUiState = UpdateUiState.Idle
 )
@@ -96,6 +99,7 @@ private data class LocalOverlays(
     val isSyncingGeo: Boolean = false,
     val geoSyncProgress: String? = null,
     val isProcessingPdf: Boolean = false,
+    val storageUsage: StorageUsageSummary = StorageUsageSummary(),
     val statusMessage: String? = null,
     val pendingBackupPreview: BackupValidationResult.Valid? = null,
     val selectedPlaza: PlazaConCentro? = null,
@@ -119,6 +123,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val ttsPlayer by lazy { GeminiTtsPlayer(app) }
     private var autoGeoSyncAttempted = false
     private var autoUpdateCheckAttempted = false
+    private var lastAutoUpdateCheckMs = 0L
 
     private val overlays = MutableStateFlow(LocalOverlays())
 
@@ -182,6 +187,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             selectedCentro = ov.selectedCentro,
             selectedColegioCodigo = ov.selectedColegioCodigo,
             focusCentroOnMap = ov.focusCentroOnMap,
+            storageUsage = ov.storageUsage,
             aiState = ov.aiState,
             updateState = ov.updateState
         )
@@ -194,6 +200,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         refreshScheduleStatus()
         reloadBarriosPolygons()
+        refreshStorageUsage()
     }
 
     private fun buildColegioSummaries(
@@ -242,6 +249,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         overlays.update { it.copy(activeTab = tab) }
         if (tab == AppTab.INICIO || tab == AppTab.AJUSTES) {
             refreshScheduleStatus()
+        }
+        if (tab == AppTab.AJUSTES) {
+            refreshStorageUsage()
         }
         if (tab == AppTab.MAPA && !autoGeoSyncAttempted) {
             val missingAny = uiState.value.centros.any { it.latitud == null || it.longitud == null }
@@ -608,6 +618,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 is SyncCheckOutcome.Error -> outcome.message
             }
             overlays.update { it.copy(isCheckingWeb = false, statusMessage = msg) }
+            refreshStorageUsage()
             if (outcome is SyncCheckOutcome.NewPublication || outcome is SyncCheckOutcome.UpdatedPublication) {
                 syncGeoCatalogs()
             }
@@ -630,6 +641,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 is SyncCheckOutcome.Error -> outcome.message
             }
             overlays.update { it.copy(isProcessingPdf = false, statusMessage = msg) }
+            refreshStorageUsage()
             if (outcome is SyncCheckOutcome.NewPublication || outcome is SyncCheckOutcome.UpdatedPublication) {
                 syncGeoCatalogs()
             }
@@ -647,6 +659,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 else -> "Reprocesado completado."
             }
             overlays.update { it.copy(isProcessingPdf = false, statusMessage = msg) }
+            refreshStorageUsage()
+        }
+    }
+
+    fun refreshStorageUsage() {
+        viewModelScope.launch {
+            val usage = repo.getStorageUsage()
+            overlays.update { it.copy(storageUsage = usage) }
+        }
+    }
+
+    fun clearLocalStorage() {
+        viewModelScope.launch {
+            val (removedPdfs, freedBytes) = repo.clearLocalPdfAndCacheStorage(removeAllLocalPdfs = true)
+            refreshStorageUsage()
+            val mb = freedBytes / (1024.0 * 1024.0)
+            val sizeText = if (mb >= 0.1) {
+                String.format(java.util.Locale.forLanguageTag("es-ES"), "%.1f MB", mb)
+            } else {
+                "${freedBytes / 1024L} KB"
+            }
+            val msg = if (removedPdfs > 0 || freedBytes > 0L) {
+                "Espacio liberado: $sizeText ($removedPdfs PDFs locales eliminados). Todas tus plazas siguen guardadas."
+            } else {
+                "Tu móvil ya está limpio (~0 MB en PDFs locales)."
+            }
+            overlays.update { it.copy(statusMessage = msg) }
         }
     }
 
@@ -654,6 +693,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val res = container.backupManager.openLocalPdf(path)
         if (res.isFailure) {
             overlays.update { it.copy(statusMessage = "No se encontró un visor PDF o el archivo no existe.") }
+        }
+    }
+
+    fun openConvocatoriaPdfOrUrl(conv: ConvocatoriaEntity) {
+        val localPath = conv.pdfLocalPath.trim()
+        if (localPath.isNotEmpty() && java.io.File(localPath).exists()) {
+            openLocalPdf(localPath)
+            return
+        }
+        val remoteUrl = conv.pdfUrl.trim()
+        if (remoteUrl.startsWith("https://", ignoreCase = true)) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(remoteUrl)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                app.startActivity(intent)
+            } catch (_: Exception) {
+                overlays.update { it.copy(statusMessage = "No se pudo abrir el enlace oficial del PDF.") }
+            }
+        } else {
+            overlays.update {
+                it.copy(statusMessage = "Este PDF se limpió del móvil para ahorrar espacio.")
+            }
         }
     }
 
@@ -703,7 +765,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
         viewModelScope.launch {
+            val before = container.prefs.getCurrent()
             container.prefs.update(transform)
+            val after = container.prefs.getCurrent()
+            if (!before.keepOnlyLatestLocalPdf && after.keepOnlyLatestLocalPdf) {
+                repo.pruneOldLocalPdfs(keepLatest = 1)
+                refreshStorageUsage()
+            }
             MonitoringScheduler.syncSchedule(app)
             refreshScheduleStatus()
         }
@@ -817,19 +885,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun checkUpdateOnAppOpen() {
         if (autoUpdateCheckAttempted) return
         autoUpdateCheckAttempted = true
+        runAutomaticUpdateCheck(minIntervalMs = 0L)
+    }
+
+    fun checkUpdateOnResume() {
+        if (!autoUpdateCheckAttempted) {
+            checkUpdateOnAppOpen()
+            return
+        }
+        runAutomaticUpdateCheck(minIntervalMs = 10L * 60L * 1000L)
+    }
+
+    private fun runAutomaticUpdateCheck(minIntervalMs: Long) {
+        val currentUi = overlays.value.updateState
+        if (currentUi !is UpdateUiState.Idle && currentUi !is UpdateUiState.UpToDate) return
+        val now = System.currentTimeMillis()
+        if (minIntervalMs > 0L && now - lastAutoUpdateCheckMs < minIntervalMs) return
+        lastAutoUpdateCheckMs = now
         viewModelScope.launch {
             val prefs = container.prefs.getCurrent()
-            if (!prefs.autoCheckUpdates || prefs.updateSourceUrl.isBlank()) return@launch
-            val sixHoursMs = 6L * 60L * 60L * 1000L
-            if (System.currentTimeMillis() - prefs.lastUpdateCheckEpochMs < sixHoursMs) return@launch
-            checkForAppUpdate(manual = false)
+            if (!prefs.autoCheckUpdates) return@launch
+            val source = prefs.updateSourceUrl.trim().ifBlank { AppUpdater.DEFAULT_UPDATE_SOURCE }
+            checkForAppUpdate(manual = false, sourceOverride = source)
         }
     }
 
     fun checkForAppUpdate(manual: Boolean, sourceOverride: String? = null) {
         viewModelScope.launch {
             val prefs = container.prefs.getCurrent()
-            val source = (sourceOverride ?: prefs.updateSourceUrl).trim()
+            val rawSource = (sourceOverride ?: prefs.updateSourceUrl).trim()
+            val source = if (!manual && rawSource.isBlank()) AppUpdater.DEFAULT_UPDATE_SOURCE else rawSource
             if (manual) {
                 overlays.update { it.copy(updateState = UpdateUiState.Checking) }
             }

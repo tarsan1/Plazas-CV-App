@@ -50,6 +50,12 @@ class ValenciaGeoCatalogTest {
         assertFalse(ValenciaGeoCatalog.barrioMatches("Benimaclet", setOf("Russafa")))
         assertTrue(ValenciaGeoCatalog.barrioMatches(null, emptySet()))
         assertFalse(ValenciaGeoCatalog.barrioMatches(null, setOf("Russafa")))
+
+        // Explicit UI selection must be false when no barrio is checked, avoiding all 70 chips stuck selected
+        assertFalse(ValenciaGeoCatalog.isBarrioSelected("Russafa", emptySet()))
+        assertFalse(ValenciaGeoCatalog.isBarrioSelected(null, emptySet()))
+        assertTrue(ValenciaGeoCatalog.isBarrioSelected("RUZAFA", setOf("Russafa")))
+        assertFalse(ValenciaGeoCatalog.isBarrioSelected("Benimaclet", setOf("Russafa")))
     }
 
     @Test

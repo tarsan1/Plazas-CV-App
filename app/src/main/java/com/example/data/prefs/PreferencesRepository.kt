@@ -47,6 +47,8 @@ class PreferencesRepository(private val context: Context) {
         val USE_SERVER_FEED = booleanPreferencesKey("use_server_feed")
         val SERVER_FEED_ETAG = stringPreferencesKey("server_feed_etag")
         val GLOBAL_SPECIALTY_SCOPE = stringPreferencesKey("global_specialty_scope")
+        val KEEP_ONLY_LATEST_LOCAL_PDF = booleanPreferencesKey("keep_only_latest_local_pdf")
+        val AUTO_FIRESTORE_BACKUP = booleanPreferencesKey("auto_firestore_backup")
     }
 
     val preferences: Flow<AppPreferences> = context.dataStore.data.map { prefs ->
@@ -91,7 +93,9 @@ class PreferencesRepository(private val context: Context) {
             lastPublishedDateIso = prefs[Keys.LAST_PUBLISHED_DATE_ISO] ?: "",
             useServerFeed = prefs[Keys.USE_SERVER_FEED] ?: true,
             serverFeedEtag = prefs[Keys.SERVER_FEED_ETAG] ?: "",
-            globalSpecialtyScope = GlobalSpecialtyScope.fromNameOrDefault(prefs[Keys.GLOBAL_SPECIALTY_SCOPE])
+            globalSpecialtyScope = GlobalSpecialtyScope.fromNameOrDefault(prefs[Keys.GLOBAL_SPECIALTY_SCOPE]),
+            keepOnlyLatestLocalPdf = prefs[Keys.KEEP_ONLY_LATEST_LOCAL_PDF] ?: false,
+            autoFirestoreBackup = prefs[Keys.AUTO_FIRESTORE_BACKUP] ?: true
         )
     }
 
@@ -126,6 +130,8 @@ class PreferencesRepository(private val context: Context) {
             prefs[Keys.USE_SERVER_FEED] = next.useServerFeed
             prefs[Keys.SERVER_FEED_ETAG] = next.serverFeedEtag
             prefs[Keys.GLOBAL_SPECIALTY_SCOPE] = next.globalSpecialtyScope.name
+            prefs[Keys.KEEP_ONLY_LATEST_LOCAL_PDF] = next.keepOnlyLatestLocalPdf
+            prefs[Keys.AUTO_FIRESTORE_BACKUP] = next.autoFirestoreBackup
         }
     }
 }

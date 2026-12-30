@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import com.example.data.backup.BackupManager
+import com.example.data.cloud.ConvocatoriaCloudDoc
 import com.example.data.db.AppDatabase
 import com.example.data.db.CentroEntity
 import com.example.data.db.CheckLogEntity
@@ -13,14 +14,17 @@ import com.example.data.db.EspecialidadEquivalenciaEntity
 import com.example.data.db.FestivoEntity
 import com.example.data.db.PlazaConCentro
 import com.example.data.db.PlazaEntity
+import com.example.data.db.SpecialtyDefaults
 import com.example.data.geo.CentrosCatalogSync
 import com.example.data.geo.GeoSyncResult
 import com.example.data.holidays.HolidayManager
 import com.example.data.holidays.MadridTime
+import com.example.data.model.StorageUsageSummary
 import com.example.data.network.GvaScraper
 import com.example.data.network.RemoteFeedResult
 import com.example.data.network.ScrapeDiscoveryResult
 import com.example.data.notifications.NotificationHelper
+import com.example.data.pdf.ExtractedPlaza
 import com.example.data.pdf.GvaPdfExtractor
 import com.example.data.pdf.PdfExtractionResult
 import com.example.data.prefs.PreferencesRepository
@@ -177,6 +181,35 @@ class AppRepository(
         }
     }
 
+    suspend fun ingestFromCloudFirestore(
+        doc: ConvocatoriaCloudDoc,
+        plazas: List<ExtractedPlaza>
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (doc.sha256.isBlank()) return@withContext false
+        if (database.convocatoriaDao().getBySha256(doc.sha256) != null) return@withContext false
+        val filtered = plazas.filter { it.especialidadCodigo in SpecialtyDefaults.ALLOWED_CODES }
+        val outcome = ingestExtractedData(
+            fechaAdjudicacion = doc.fechaAdjudicacion,
+            fechaDocumento = doc.fechaDocumento,
+            titulo = doc.titulo,
+            sha256 = doc.sha256,
+            pageCount = doc.pageCount,
+            totalRowsDetected = doc.totalRowsInPdf,
+            targetPlazas = filtered,
+            savedLocalPath = "",
+            savedFileSize = 0L,
+            sourceType = "FIRESTORE_SYNC",
+            pdfUrl = doc.pdfUrl.orEmpty(),
+            etag = doc.etag,
+            lastModified = doc.lastModifiedHeader,
+            trigger = "FIRESTORE_RESTORE",
+            startMillis = System.currentTimeMillis(),
+            httpStatus = 200,
+            notifyUser = false
+        )
+        outcome is SyncCheckOutcome.NewPublication || outcome is SyncCheckOutcome.UpdatedPublication
+    }
+
     suspend fun importPdfFromUri(uri: Uri): SyncCheckOutcome = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
         val tempFile = File(context.cacheDir, "import_${System.currentTimeMillis()}.pdf")
@@ -248,7 +281,54 @@ class AppRepository(
         val savedLocalPath = if (trimmedPageCount > 0 && archiveFile.exists()) archiveFile.absolutePath else ""
         val savedFileSize = if (trimmedPageCount > 0 && archiveFile.exists()) archiveFile.length() else 0L
 
-        val previousVersions = database.convocatoriaDao().getByFecha(ok.fechaAdjudicacion)
+        val outcome = ingestExtractedData(
+            fechaAdjudicacion = ok.fechaAdjudicacion,
+            fechaDocumento = ok.fechaDocumento,
+            titulo = ok.titulo,
+            sha256 = ok.sha256,
+            pageCount = trimmedPageCount,
+            totalRowsDetected = ok.totalRowsDetected,
+            targetPlazas = ok.targetPlazas,
+            savedLocalPath = savedLocalPath,
+            savedFileSize = savedFileSize,
+            sourceType = sourceType,
+            pdfUrl = pdfUrl,
+            etag = etag,
+            lastModified = lastModified,
+            trigger = trigger,
+            startMillis = startMillis,
+            httpStatus = httpStatus,
+            notifyUser = sourceType != "IMPORT_LOCAL"
+        )
+        if (prefs.getCurrent().keepOnlyLatestLocalPdf) {
+            pruneOldLocalPdfs(keepLatest = 1)
+        }
+        return outcome
+    }
+
+    private suspend fun ingestExtractedData(
+        fechaAdjudicacion: String,
+        fechaDocumento: String,
+        titulo: String,
+        sha256: String,
+        pageCount: Int,
+        totalRowsDetected: Int,
+        targetPlazas: List<ExtractedPlaza>,
+        savedLocalPath: String,
+        savedFileSize: Long,
+        sourceType: String,
+        pdfUrl: String,
+        etag: String?,
+        lastModified: String?,
+        trigger: String,
+        startMillis: Long,
+        httpStatus: Int?,
+        notifyUser: Boolean
+    ): SyncCheckOutcome {
+        val strictPlazas = targetPlazas.filter {
+            it.especialidadCodigo in SpecialtyDefaults.ALLOWED_CODES
+        }
+        val previousVersions = database.convocatoriaDao().getByFecha(fechaAdjudicacion)
         val versionNumber = (previousVersions.maxOfOrNull { it.versionNumber } ?: 0) + 1
         val isUpdateVersion = previousVersions.isNotEmpty()
         val previousPlazas = if (isUpdateVersion) {
@@ -257,41 +337,41 @@ class AppRepository(
         } else emptyList()
 
         val prevByLloc = previousPlazas.associateBy { "${it.especialidadCodigo}|${it.centroCodigo}|${it.lloc}" }
-        val newKeys = ok.targetPlazas.map { "${it.especialidadCodigo}|${it.centroCodigo}|${it.lloc}" }.toSet()
+        val newKeys = strictPlazas.map { "${it.especialidadCodigo}|${it.centroCodigo}|${it.lloc}" }.toSet()
 
         var addedCount = 0
         var modifiedCount = 0
         val removedCount = if (isUpdateVersion) prevByLloc.keys.count { it !in newKeys } else 0
 
         val convEntity = ConvocatoriaEntity(
-            fechaAdjudicacion = ok.fechaAdjudicacion,
-            fechaDocumento = ok.fechaDocumento,
-            titulo = ok.titulo,
+            fechaAdjudicacion = fechaAdjudicacion,
+            fechaDocumento = fechaDocumento,
+            titulo = titulo,
             pdfUrl = pdfUrl,
-            pdfSha256 = ok.sha256,
+            pdfSha256 = sha256,
             pdfLocalPath = savedLocalPath,
             pdfFileSize = savedFileSize,
-            pdfPageCount = trimmedPageCount,
+            pdfPageCount = pageCount,
             versionNumber = versionNumber,
             isActiveVersion = true,
             source = sourceType,
             detectedAtMillis = startMillis,
             processedAtMillis = System.currentTimeMillis(),
             estado = "PROCESADO",
-            totalRowsInPdf = ok.totalRowsDetected,
-            matchingRowsExtracted = ok.targetPlazas.size,
+            totalRowsInPdf = totalRowsDetected,
+            matchingRowsExtracted = strictPlazas.size,
             etag = etag,
             lastModifiedHeader = lastModified
         )
 
         val convId = database.convocatoriaDao().insert(convEntity)
         if (isUpdateVersion) {
-            database.convocatoriaDao().markOldVersionsInactive(ok.fechaAdjudicacion, convId)
+            database.convocatoriaDao().markOldVersionsInactive(fechaAdjudicacion, convId)
             previousVersions.forEach { database.plazaDao().hideByConvocatoria(it.id) }
         }
 
         // Insert missing centros cleanly (preserve existing geo data)
-        val newCentros = ok.targetPlazas
+        val newCentros = strictPlazas
             .filter { it.centroCodigo.isNotBlank() }
             .distinctBy { it.centroCodigo }
             .map { p ->
@@ -307,7 +387,7 @@ class AppRepository(
             database.centroDao().insertIgnore(newCentros)
         }
 
-        val plazaEntities = ok.targetPlazas.map { p ->
+        val plazaEntities = strictPlazas.map { p ->
             val cmpKey = "${p.especialidadCodigo}|${p.centroCodigo}|${p.lloc}"
             val prev = prevByLloc[cmpKey]
             val diffStatus = when {
@@ -366,7 +446,9 @@ class AppRepository(
         database.convocatoriaDao().update(savedConv)
 
         // Assign València barrios if GeoJSON cache already exists
-        geoSync.assignBarriosFromCacheIfAvailable()
+        if (sourceType != "GITHUB_ARCHIVE" && sourceType != "FIRESTORE_SYNC") {
+            geoSync.assignBarriosFromCacheIfAvailable()
+        }
 
         // Stop further automatic checks for today once a new web document is published
         if (sourceType == "WEB_AUTO" || sourceType == "WEB_MANUAL") {
@@ -374,14 +456,14 @@ class AppRepository(
             prefs.update { it.copy(lastPublishedDateIso = todayIso) }
         }
 
-        // Notify if matching specialties exist (ONLY when a document is actually published)
+        // Notify if matching specialties exist
         val settings = prefs.getCurrent()
-        val countsByGroup = ok.targetPlazas.groupingBy { it.especialidadGrupo }.eachCount()
-        if (sourceType != "IMPORT_LOCAL" && (!isUpdateVersion || settings.notifyOnUpdatedVersion)) {
+        val countsByGroup = strictPlazas.groupingBy { it.especialidadGrupo }.eachCount()
+        if (notifyUser && (!isUpdateVersion || settings.notifyOnUpdatedVersion)) {
             notificationHelper.notifyNewPlazasIfNotSent(
                 convocatoriaId = convId,
-                pdfSha256 = ok.sha256,
-                fechaAdjudicacion = ok.fechaAdjudicacion,
+                pdfSha256 = sha256,
+                fechaAdjudicacion = fechaAdjudicacion,
                 specialtyCounts = countsByGroup,
                 notifiedSpecialties = settings.notifiedSpecialties,
                 isUpdateVersion = isUpdateVersion,
@@ -391,9 +473,9 @@ class AppRepository(
 
         val logKind = if (isUpdateVersion) "ACTUALIZACION_PDF" else "NUEVA_PUBLICACION"
         val logMsg = if (isUpdateVersion) {
-            "Versión v$versionNumber (${MadridTime.formatDisplayDate(ok.fechaAdjudicacion)}): +$addedCount nuevas, $modifiedCount modificadas, $removedCount retiradas."
+            "Versión v$versionNumber (${MadridTime.formatDisplayDate(fechaAdjudicacion)}): +$addedCount nuevas, $modifiedCount modificadas, $removedCount retiradas."
         } else {
-            "Guardadas ${plazaEntities.size} plazas de ${ok.totalRowsDetected} filas (${MadridTime.formatDisplayDate(ok.fechaAdjudicacion)})."
+            "Guardadas ${plazaEntities.size} plazas de $totalRowsDetected filas (${MadridTime.formatDisplayDate(fechaAdjudicacion)})."
         }
         logCheck(trigger, logKind, httpStatus, pdfUrl.ifBlank { null }, logMsg, startMillis)
 
@@ -537,6 +619,96 @@ class AppRepository(
         file.writeText(backupManager.exportBackupJson(), Charsets.UTF_8)
         file
     }
+
+    suspend fun getStorageUsage(): StorageUsageSummary = withContext(Dispatchers.IO) {
+        val pdfFiles = pdfArchiveDir.listFiles()?.filter { it.isFile }.orEmpty()
+        val pdfBytes = pdfFiles.sumOf { it.length() }
+        val osmCacheSize = folderSizeBytes(File(context.cacheDir, "osmdroid")) +
+            folderSizeBytes(File(context.filesDir, "osmdroid"))
+        val tempFilesBytes = folderSizeBytes(File(context.cacheDir, "exports")) +
+            folderSizeBytes(File(context.cacheDir, "updates")) +
+            context.cacheDir.listFiles()
+                ?.filter { it.isFile && (it.name.startsWith("download_") || it.name.startsWith("import_")) }
+                ?.sumOf { it.length() }.orZero()
+        StorageUsageSummary(
+            localPdfCount = pdfFiles.size,
+            localPdfBytes = pdfBytes,
+            mapCacheBytes = osmCacheSize,
+            tempCacheBytes = tempFilesBytes
+        )
+    }
+
+    suspend fun pruneOldLocalPdfs(keepLatest: Int = 1): Pair<Int, Long> = withContext(Dispatchers.IO) {
+        val allConvs = database.convocatoriaDao().getAll()
+        var removedCount = 0
+        var freedBytes = 0L
+        val keptPaths = mutableSetOf<String>()
+
+        var keptSoFar = 0
+        for (conv in allConvs) {
+            val path = conv.pdfLocalPath.trim()
+            if (path.isEmpty()) continue
+            val file = File(path)
+            if (!file.exists()) {
+                database.convocatoriaDao().update(conv.copy(pdfLocalPath = "", pdfFileSize = 0L))
+                continue
+            }
+            if (keptSoFar < keepLatest) {
+                keptSoFar++
+                keptPaths.add(file.absolutePath)
+            } else {
+                val size = file.length()
+                if (file.delete()) {
+                    removedCount++
+                    freedBytes += size
+                }
+                database.convocatoriaDao().update(conv.copy(pdfLocalPath = "", pdfFileSize = 0L))
+            }
+        }
+
+        // Remove orphan PDFs not referenced by kept convocatorias
+        pdfArchiveDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.absolutePath !in keptPaths) {
+                val size = f.length()
+                if (f.delete()) {
+                    removedCount++
+                    freedBytes += size
+                }
+            }
+        }
+        removedCount to freedBytes
+    }
+
+    suspend fun clearLocalPdfAndCacheStorage(removeAllLocalPdfs: Boolean = true): Pair<Int, Long> = withContext(Dispatchers.IO) {
+        val (removedPdfs, freedPdfs) = pruneOldLocalPdfs(if (removeAllLocalPdfs) 0 else 1)
+        var freedExtras = 0L
+        listOf(
+            File(context.cacheDir, "exports"),
+            File(context.cacheDir, "updates"),
+            File(context.cacheDir, "osmdroid"),
+            File(context.filesDir, "osmdroid")
+        ).forEach { dir ->
+            if (dir.exists()) {
+                freedExtras += folderSizeBytes(dir)
+                dir.deleteRecursively()
+            }
+        }
+        context.cacheDir.listFiles()?.forEach { f ->
+            if (f.isFile && (f.name.startsWith("download_") || f.name.startsWith("import_"))) {
+                val len = f.length()
+                if (f.delete()) freedExtras += len
+            }
+        }
+        removedPdfs to (freedPdfs + freedExtras)
+    }
+
+    private fun folderSizeBytes(file: File): Long {
+        if (!file.exists()) return 0L
+        if (file.isFile) return file.length()
+        return file.listFiles()?.sumOf { folderSizeBytes(it) } ?: 0L
+    }
+
+    private fun Long?.orZero(): Long = this ?: 0L
 
     private suspend fun logCheck(
         trigger: String,

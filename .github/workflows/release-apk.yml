@@ -7,14 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: 'Etiqueta de la versión (ej. v1.0, v1.1). Déjalo vacío para leer versionName de Gradle.'
+        description: 'Etiqueta opcional (déjalo vacío para subir automáticamente +1 la última versión, ej. v1.1 -> v1.2)'
         required: false
         default: ''
         type: string
       release_notes:
         description: 'Novedades para mostrar en el aviso de actualización del móvil'
         required: false
-        default: 'Compilación automática desde GitHub Actions.'
+        default: 'Actualización de Plazas Docentes CV compilada automáticamente desde GitHub Actions.'
         type: string
       publish_release:
         description: 'Publicar en GitHub Releases (necesario para el aviso automático de la app)'
@@ -25,6 +25,9 @@ on:
 permissions:
   contents: write
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
   build-and-release:
     name: Compilar y publicar APK
@@ -33,6 +36,8 @@ jobs:
     steps:
       - name: Descargar código del repositorio
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Comprobar archivos necesarios del proyecto
         run: |
@@ -46,11 +51,6 @@ jobs:
               exit 1
             fi
           done
-          if [ -f app/google-services.json ]; then
-            echo "OK: app/google-services.json"
-          else
-            echo "::warning::app/google-services.json no está en el repositorio; se comprobará el secret GOOGLE_SERVICES_JSON_BASE64."
-          fi
 
       - name: Asegurar configuración de Firebase (google-services.json)
         env:
@@ -63,8 +63,7 @@ jobs:
             mkdir -p app
             printf '%s' "$GOOGLE_SERVICES_B64" | tr -d '\r\n ' | base64 -d > app/google-services.json
           else
-            echo "::error::Falta app/google-services.json. Súbelo al repositorio (carpeta app/) o añade el secret GOOGLE_SERVICES_JSON_BASE64 para que funcione el asistente de IA."
-            exit 1
+            echo "::warning::No se encontró app/google-services.json ni el secret GOOGLE_SERVICES_JSON_BASE64. Se compilará la APK igualmente (el asistente de IA necesitará ese archivo o secret para activarse)."
           fi
 
       - name: Configurar Java 21 (Temurin)
@@ -120,43 +119,166 @@ jobs:
       - name: Dar permisos de ejecución a Gradle Wrapper
         run: chmod +x gradlew
 
-      - name: Determinar versión y etiqueta
+      - name: Determinar versión siguiente (+1) y actualizar Gradle
         id: meta
         env:
           INPUT_VERSION_TAG: ${{ inputs.version_tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          APP_VER_NAME=$(grep -m1 -oE 'versionName\s*=\s*"[^"]+"' app/build.gradle.kts | sed -E 's/.*"([^"]+)"/\1/')
-          APP_VER_CODE=$(grep -m1 -oE 'versionCode\s*=\s*[0-9]+' app/build.gradle.kts | grep -oE '[0-9]+')
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          elif [ -n "$INPUT_VERSION_TAG" ]; then
-            TAG="$INPUT_VERSION_TAG"
-          else
-            TAG="v${APP_VER_NAME:-1.0}"
-          fi
-          TAG=$(printf '%s' "$TAG" | tr -cd 'A-Za-z0-9._-')
-          if [[ "$TAG" != v* && "$TAG" =~ ^[0-9] ]]; then
-            TAG="v${TAG}"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version_name=${APP_VER_NAME:-1.0}" >> "$GITHUB_OUTPUT"
-          echo "version_code=${APP_VER_CODE:-1}" >> "$GITHUB_OUTPUT"
-          echo "apk_name=PlazasDocentesCV-${TAG}.apk" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.request
+
+          gradle_path = "app/build.gradle.kts"
+          with open(gradle_path, "r", encoding="utf-8") as f:
+              gradle_text = f.read()
+
+          m_name = re.search(r'versionName\s*=\s*"([^"]+)"', gradle_text)
+          m_code = re.search(r'versionCode\s*=\s*([0-9]+)', gradle_text)
+          gradle_name = m_name.group(1) if m_name else "1.2"
+          gradle_code = int(m_code.group(1)) if m_code else 3
+
+          def parse_ver(raw: str):
+              s = (raw or "").strip().lstrip("vV")
+              m = re.match(r'^(\d+)\.(\d+)(?:\.(\d+))?', s)
+              if m:
+                  return (int(m.group(1)), int(m.group(2)))
+              m1 = re.match(r'^(\d+)$', s)
+              if m1:
+                  return (int(m1.group(1)), 0)
+              return None
+
+          known_vers = []
+          known_codes = [gradle_code]
+
+          # Leer etiquetas git existentes en el repositorio
+          try:
+              out = subprocess.check_output(["git", "tag", "--list"], text=True)
+              for line in out.splitlines():
+                  v = parse_ver(line)
+                  if v is not None:
+                      known_vers.append(v)
+          except Exception as e:
+              print("Aviso leyendo git tags:", e)
+
+          # Leer Releases existentes en GitHub API para detectar últimas versiones y versionCode
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          token = os.environ.get("GH_TOKEN", "")
+          if repo:
+              try:
+                  req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/releases?per_page=50",
+                      headers={
+                          "Accept": "application/vnd.github+json",
+                          "User-Agent": "PlazasDocentesCV-ReleaseBot",
+                          **({"Authorization": f"Bearer {token}"} if token else {}),
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      releases = json.loads(resp.read().decode("utf-8", errors="replace"))
+                      for rel in releases:
+                          if rel.get("draft"):
+                              continue
+                          v = parse_ver(rel.get("tag_name", ""))
+                          if v is not None:
+                              known_vers.append(v)
+                          body = rel.get("body", "") or ""
+                          mc = re.search(r'(?i)versionCode\s*[:=]\s*(\d+)', body)
+                          if mc:
+                              known_codes.append(int(mc.group(1)))
+              except Exception as e:
+                  print("Aviso leyendo releases de GitHub:", e)
+
+          github_ref = os.environ.get("GITHUB_REF", "")
+          github_ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          input_tag = re.sub(r'[^A-Za-z0-9._-]', '', os.environ.get("INPUT_VERSION_TAG", "").strip())
+
+          gradle_tuple = parse_ver(gradle_name) or (1, 2)
+
+          if github_ref.startswith("refs/tags/") and github_ref_name:
+              tag = re.sub(r'[^A-Za-z0-9._-]', '', github_ref_name)
+              parsed = parse_ver(tag) or gradle_tuple
+              ver_name = tag.lstrip("vV")
+          elif input_tag:
+              tag = input_tag if (input_tag.startswith("v") or not input_tag[0].isdigit()) else f"v{input_tag}"
+              parsed = parse_ver(tag) or gradle_tuple
+              ver_name = tag.lstrip("vV")
+          else:
+              if known_vers:
+                  max_major, max_minor = max(known_vers)
+                  next_from_repo = (max_major, max_minor + 1)
+                  target_major, target_minor = max(next_from_repo, gradle_tuple)
+              else:
+                  target_major, target_minor = gradle_tuple
+              parsed = (target_major, target_minor)
+              ver_name = f"{target_major}.{target_minor}"
+              tag = f"v{ver_name}"
+
+          target_major, target_minor = parsed
+          ver_code = max(
+              gradle_code,
+              max(known_codes) + 1 if known_codes else 1,
+              target_major * 1000 + target_minor + 1,
+          )
+
+          new_gradle = re.sub(r'versionCode\s*=\s*[0-9]+', f'versionCode = {ver_code}', gradle_text, count=1)
+          new_gradle = re.sub(r'versionName\s*=\s*"[^"]+"', f'versionName = "{ver_name}"', new_gradle, count=1)
+          with open(gradle_path, "w", encoding="utf-8") as f:
+              f.write(new_gradle)
+
+          apk_name = f"PlazasDocentesCV-{tag}.apk"
+          print(f"Release -> tag={tag}, versionName={ver_name}, versionCode={ver_code}, known_vers={known_vers}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version_name={ver_name}\n")
+              out.write(f"version_code={ver_code}\n")
+              out.write(f"apk_name={apk_name}\n")
+          PY
 
       - name: Compilar APK con Gradle
         run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
-      - name: Preparar archivo APK y huella SHA-256
+      - name: Preparar archivo APK, manifiesto version.json y huella SHA-256
         id: apk
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
           SRC="app/build/outputs/apk/debug/app-debug.apk"
-          DST="dist/${{ steps.meta.outputs.apk_name }}"
+          DST="dist/${APK_NAME}"
           mkdir -p dist
           cp "$SRC" "$DST"
           SHA=$(sha256sum "$DST" | awk '{print $1}')
+          export SHA
+          python3 - <<'PY'
+          import json
+          import os
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          apk_name = os.environ["APK_NAME"]
+          notes = (os.environ.get("RELEASE_NOTES") or "").strip() or "Actualización de Plazas Docentes CV publicada automáticamente."
+          manifest = {
+              "versionCode": int(os.environ["VERSION_CODE"]),
+              "versionName": os.environ["VERSION_NAME"],
+              "notes": notes,
+              "apkUrl": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
+              "sha256": os.environ["SHA"],
+              "releasePageUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+          }
+          with open("dist/version.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          PY
           echo "path=${DST}" >> "$GITHUB_OUTPUT"
+          echo "manifest_path=dist/version.json" >> "$GITHUB_OUTPUT"
           echo "sha256=${SHA}" >> "$GITHUB_OUTPUT"
-          ls -lh "$DST"
+          ls -lh dist/
 
       - name: Guardar APK como artefacto descargable
         uses: actions/upload-artifact@v4
@@ -173,9 +295,11 @@ jobs:
           name: Plazas Docentes CV ${{ steps.meta.outputs.tag }}
           draft: false
           prerelease: false
-          files: ${{ steps.apk.outputs.path }}
+          files: |
+            ${{ steps.apk.outputs.path }}
+            ${{ steps.apk.outputs.manifest_path }}
           body: |
-            ${{ inputs.release_notes || 'Actualización publicada automáticamente desde GitHub Actions.' }}
+            ${{ inputs.release_notes || 'Actualización de Plazas Docentes CV publicada automáticamente.' }}
 
             versionCode: ${{ steps.meta.outputs.version_code }}
             SHA-256: `${{ steps.apk.outputs.sha256 }}`

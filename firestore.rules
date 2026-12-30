@@ -1,0 +1,195 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all reads and writes unless explicitly matched below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string &&
+             id.size() >= 1 &&
+             id.size() <= 128 &&
+             id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidConvocatoriaCloudDoc(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.userId.size() >= 1 &&
+             data.userId.size() <= 128 &&
+             data.sha256 is string &&
+             data.sha256.size() >= 16 &&
+             data.sha256.size() <= 128 &&
+             data.fechaAdjudicacion is string &&
+             data.fechaAdjudicacion.size() >= 8 &&
+             data.fechaAdjudicacion.size() <= 32 &&
+             data.fechaDocumento is string &&
+             data.fechaDocumento.size() <= 64 &&
+             data.titulo is string &&
+             data.titulo.size() >= 1 &&
+             data.titulo.size() <= 300 &&
+             data.source is string &&
+             data.source.size() >= 1 &&
+             data.source.size() <= 64 &&
+             data.totalRowsInPdf is int &&
+             data.totalRowsInPdf >= 0 &&
+             data.totalRowsInPdf <= 100000 &&
+             data.matchingRowsExtracted is int &&
+             data.matchingRowsExtracted >= 0 &&
+             data.matchingRowsExtracted <= 50000 &&
+             data.chunkCount is int &&
+             data.chunkCount >= 0 &&
+             data.chunkCount <= 500 &&
+             (!('pdfUrl' in data) || (data.pdfUrl is string && data.pdfUrl.size() <= 1000)) &&
+             (!('pageCount' in data) || (data.pageCount is int && data.pageCount >= 0 && data.pageCount <= 5000)) &&
+             (!('versionNumber' in data) || (data.versionNumber is int && data.versionNumber >= 1 && data.versionNumber <= 1000)) &&
+             (!('activeVersion' in data) || data.activeVersion is bool) &&
+             (!('etag' in data) || (data.etag is string && data.etag.size() <= 256)) &&
+             (!('lastModifiedHeader' in data) || (data.lastModifiedHeader is string && data.lastModifiedHeader.size() <= 128)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidConvocatoriaChunkDoc(data) {
+      return data.userId is string &&
+             data.userId == request.auth.uid &&
+             data.userId.size() >= 1 &&
+             data.userId.size() <= 128 &&
+             data.convSha256 is string &&
+             data.convSha256.size() >= 16 &&
+             data.convSha256.size() <= 128 &&
+             data.chunkIndex is int &&
+             data.chunkIndex >= 0 &&
+             data.chunkIndex <= 500 &&
+             data.plazas is list &&
+             data.plazas.size() <= 150 &&
+             (data.plazas.size() == 0 || data.plazas[0] is map) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    match /users/{userId}/convocatorias/{convocatoriaId} {
+      allow get: if isOwner(userId) && isValidId(convocatoriaId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(convocatoriaId) &&
+                       incoming().userId == userId &&
+                       incoming().keys().hasAll([
+                         'userId',
+                         'sha256',
+                         'fechaAdjudicacion',
+                         'fechaDocumento',
+                         'titulo',
+                         'source',
+                         'totalRowsInPdf',
+                         'matchingRowsExtracted',
+                         'chunkCount',
+                         'createdAt',
+                         'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId',
+                         'sha256',
+                         'fechaAdjudicacion',
+                         'fechaDocumento',
+                         'titulo',
+                         'pdfUrl',
+                         'pageCount',
+                         'versionNumber',
+                         'activeVersion',
+                         'source',
+                         'totalRowsInPdf',
+                         'matchingRowsExtracted',
+                         'chunkCount',
+                         'etag',
+                         'lastModifiedHeader',
+                         'createdAt',
+                         'updatedAt'
+                       ]) &&
+                       isValidConvocatoriaCloudDoc(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(convocatoriaId) &&
+                       isValidConvocatoriaCloudDoc(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().sha256 == existing().sha256 &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'chunkCount',
+                         'activeVersion',
+                         'matchingRowsExtracted',
+                         'totalRowsInPdf',
+                         'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(convocatoriaId);
+
+      match /chunks/{chunkId} {
+        allow get: if isOwner(userId) && isValidId(convocatoriaId) && isValidId(chunkId);
+        allow list: if isOwner(userId) && isValidId(convocatoriaId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(convocatoriaId) &&
+                         isValidId(chunkId) &&
+                         isValidConvocatoriaChunkDoc(incoming()) &&
+                         incoming().userId == userId &&
+                         incoming().keys().hasAll([
+                           'userId',
+                           'convSha256',
+                           'chunkIndex',
+                           'plazas',
+                           'createdAt',
+                           'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId',
+                           'convSha256',
+                           'chunkIndex',
+                           'plazas',
+                           'createdAt',
+                           'updatedAt'
+                         ]) &&
+                         exists(/databases/$(database)/documents/users/$(userId)/convocatorias/$(convocatoriaId));
+
+        allow update: if isOwner(userId) &&
+                         isValidId(convocatoriaId) &&
+                         isValidId(chunkId) &&
+                         isValidConvocatoriaChunkDoc(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().convSha256 == existing().convSha256 &&
+                         incoming().chunkIndex == existing().chunkIndex &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'plazas',
+                           'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(convocatoriaId) && isValidId(chunkId);
+      }
+    }
+  }
+}

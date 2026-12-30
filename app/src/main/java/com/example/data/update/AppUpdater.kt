@@ -226,6 +226,103 @@ object AppUpdater {
         return m?.groupValues?.getOrNull(1)?.toIntOrNull()
     }
 
+    fun extractLatestTagFromWebResponse(body: String, finalUrl: String?): String? {
+        val trimmed = body.trim()
+        if (trimmed.startsWith("{")) {
+            val fromJson = runCatching {
+                JSONObject(trimmed).optString("tag_name", "").trim()
+            }.getOrNull()
+            if (!fromJson.isNullOrBlank()) return fromJson
+        }
+        val fromUrl = finalUrl?.let { url ->
+            Regex("""/releases/tag/([^/?#<>\s]+)""").find(url)?.groupValues?.getOrNull(1)
+        }?.trim()
+        if (!fromUrl.isNullOrBlank()) return fromUrl
+
+        val fromHtml = Regex("""/releases/(?:tag|expanded_assets)/([^"'?#<>\s]+)""")
+            .find(body)?.groupValues?.getOrNull(1)?.trim()
+        return fromHtml?.takeIf { it.isNotBlank() }
+    }
+
+    fun extractApkUrlFromExpandedAssetsHtml(html: String): String? {
+        val absMatch = Regex("""https://github\.com/[^"'\s<>]+/releases/download/[^"'\s<>]+\.apk""", RegexOption.IGNORE_CASE)
+            .find(html)?.value
+        if (!absMatch.isNullOrBlank()) return absMatch
+
+        val relMatch = Regex("""href=["'](/[^"'\s<>]+/releases/download/[^"'\s<>]+\.apk)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)
+        return relMatch?.let { "https://github.com$it" }
+    }
+
+    private fun fetchViaGitHubWebFallback(repoSlug: String): UpdateInfo? {
+        val latestUrl = "https://github.com/$repoSlug/releases/latest"
+        var detectedTag: String? = null
+        for (acceptHeader in listOf("application/json", "text/html")) {
+            val req = Request.Builder()
+                .url(latestUrl)
+                .header("User-Agent", "PlazasDocentesCV-Android")
+                .header("Accept", acceptHeader)
+                .build()
+            val candidate = runCatching {
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val body = resp.body?.string().orEmpty()
+                    extractLatestTagFromWebResponse(body, resp.request.url.toString())
+                }
+            }.getOrNull()
+            if (!candidate.isNullOrBlank()) {
+                detectedTag = candidate
+                break
+            }
+        }
+        val tag = detectedTag ?: return null
+        val releasePage = "https://github.com/$repoSlug/releases/tag/$tag"
+
+        // 1) Intentar leer version.json adjunto a la Release (contiene versionCode, sha256 y notas exactas)
+        val manifestUrl = "https://github.com/$repoSlug/releases/download/$tag/version.json"
+        val manifestReq = Request.Builder()
+            .url(manifestUrl)
+            .header("User-Agent", "PlazasDocentesCV-Android")
+            .build()
+        val fromManifest = runCatching {
+            client.newCall(manifestReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val jsonText = resp.body?.string().orEmpty()
+                parseVersionManifestJson(jsonText)?.copy(
+                    releasePageUrl = releasePage,
+                    sourceLabel = "GitHub · $repoSlug"
+                )
+            }
+        }.getOrNull()
+        if (fromManifest != null) return fromManifest
+
+        // 2) Respaldo: inspeccionar los adjuntos públicos de la Release en GitHub
+        val expandedReq = Request.Builder()
+            .url("https://github.com/$repoSlug/releases/expanded_assets/$tag")
+            .header("User-Agent", "PlazasDocentesCV-Android")
+            .build()
+        val apkUrl = runCatching {
+            client.newCall(expandedReq).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                extractApkUrlFromExpandedAssetsHtml(resp.body?.string().orEmpty())
+            }
+        }.getOrNull() ?: return null
+
+        val inferredCode = if (tag.matches(Regex("""^[vV]?\d+$"""))) {
+            tag.removePrefix("v").removePrefix("V").toIntOrNull()
+        } else null
+
+        return UpdateInfo(
+            versionCode = inferredCode,
+            versionName = tag,
+            notes = "Hay una nueva versión publicada en GitHub Releases.",
+            apkUrl = apkUrl,
+            sha256 = null,
+            releasePageUrl = releasePage,
+            sourceLabel = "GitHub · $repoSlug"
+        )
+    }
+
     suspend fun checkForUpdate(
         sourceInput: String,
         currentVersionCode: Int,
@@ -253,40 +350,54 @@ object AppUpdater {
             reqBuilder.header("Accept", "application/vnd.github+json")
         }
 
+        var apiError: String? = null
+        var info: UpdateInfo? = null
+
         try {
             client.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    val hint = if (endpoint is CheckEndpoint.GitHubRelease && resp.code == 404) {
+                    apiError = if (endpoint is CheckEndpoint.GitHubRelease && resp.code == 404) {
                         "No se encontró ninguna Release publicada en ${endpoint.repoSlug}."
                     } else {
                         "El servidor respondió con código HTTP ${resp.code}."
                     }
-                    return@withContext UpdateCheckResult.Error(hint)
-                }
-                val body = resp.body?.string().orEmpty()
-                if (body.isBlank()) {
-                    return@withContext UpdateCheckResult.Error("La respuesta de actualización está vacía.")
-                }
-                val info = when (endpoint) {
-                    is CheckEndpoint.GitHubRelease -> parseGitHubReleaseJson(body, endpoint.repoSlug)
-                    is CheckEndpoint.DirectJson -> parseVersionManifestJson(body)
-                } ?: return@withContext UpdateCheckResult.Error(
-                    when (endpoint) {
-                        is CheckEndpoint.GitHubRelease ->
-                            "La última Release no contiene ningún archivo .apk con enlace HTTPS."
-                        is CheckEndpoint.DirectJson ->
-                            "El archivo JSON no tiene versión o enlace apkUrl HTTPS válido."
-                    }
-                )
-
-                if (isNewerVersion(info.versionCode, info.versionName, currentVersionCode, currentVersionName)) {
-                    UpdateCheckResult.UpdateAvailable(info)
                 } else {
-                    UpdateCheckResult.UpToDate(info.displayVersion)
+                    val body = resp.body?.string().orEmpty()
+                    if (body.isBlank()) {
+                        apiError = "La respuesta de actualización está vacía."
+                    } else {
+                        info = when (endpoint) {
+                            is CheckEndpoint.GitHubRelease -> parseGitHubReleaseJson(body, endpoint.repoSlug)
+                            is CheckEndpoint.DirectJson -> parseVersionManifestJson(body)
+                        }
+                        if (info == null) {
+                            apiError = when (endpoint) {
+                                is CheckEndpoint.GitHubRelease ->
+                                    "La última Release no contiene ningún archivo .apk con enlace HTTPS."
+                                is CheckEndpoint.DirectJson ->
+                                    "El archivo JSON no tiene versión o enlace apkUrl HTTPS válido."
+                            }
+                        }
+                    }
                 }
             }
         } catch (e: Exception) {
-            UpdateCheckResult.Error("No se pudo comprobar si hay actualizaciones: ${e.localizedMessage ?: "error de red"}")
+            apiError = "No se pudo comprobar si hay actualizaciones: ${e.localizedMessage ?: "error de red"}"
+        }
+
+        if (info == null && endpoint is CheckEndpoint.GitHubRelease) {
+            info = fetchViaGitHubWebFallback(endpoint.repoSlug)
+        }
+
+        val resolvedInfo = info
+            ?: return@withContext UpdateCheckResult.Error(
+                apiError ?: "No se pudo obtener la información de la última versión."
+            )
+
+        if (isNewerVersion(resolvedInfo.versionCode, resolvedInfo.versionName, currentVersionCode, currentVersionName)) {
+            UpdateCheckResult.UpdateAvailable(resolvedInfo)
+        } else {
+            UpdateCheckResult.UpToDate(resolvedInfo.displayVersion)
         }
     }
 

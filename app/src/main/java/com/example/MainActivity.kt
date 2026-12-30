@@ -44,17 +44,32 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.core.content.ContextCompat
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.cloud.CloudSyncUiState
+import com.example.data.cloud.ConvocatoriaCloudDoc
+import com.example.data.cloud.FirestoreSyncRepository
 import com.example.ui.AppTab
 import com.example.ui.MainViewModel
+import com.example.ui.auth.attemptAutoSignIn
+import com.example.ui.auth.authStateFlow
+import com.example.ui.auth.signOutGoogle
+import com.example.ui.cloud.FirestoreCloudSyncViewModel
 import com.example.ui.components.CentroGeoEditorDialog
 import com.example.ui.components.ColegioHistorySheet
 import com.example.ui.components.UpdateDialog
@@ -64,6 +79,10 @@ import com.example.ui.screens.InicioScreen
 import com.example.ui.screens.MapaScreen
 import com.example.ui.screens.PlazasScreen
 import com.example.ui.theme.PlazasDocentesCVTheme
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -77,15 +96,100 @@ class MainActivity : ComponentActivity() {
             val state by vm.uiState.collectAsStateWithLifecycle()
             val snackbarHostState = remember { SnackbarHostState() }
             val lifecycleOwner = LocalLifecycleOwner.current
+            val scope = rememberCoroutineScope()
+            val credentialManager = remember { CredentialManager.create(this@MainActivity) }
+            val currentUser by Firebase.auth.authStateFlow()
+                .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
+
+            var cloudStateSnapshot by remember {
+                mutableStateOf<CloudSyncUiState<List<ConvocatoriaCloudDoc>>?>(null)
+            }
+            var isCloudSyncing by remember { mutableStateOf(false) }
+            var uploadCloudAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+            var restoreCloudAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+            val activeUser = currentUser
+            if (activeUser != null) {
+                key(activeUser.uid) {
+                    val cloudVm: FirestoreCloudSyncViewModel = viewModel(
+                        key = activeUser.uid,
+                        factory = viewModelFactory {
+                            initializer {
+                                val app = checkNotNull(this[APPLICATION_KEY]) as PlazasApp
+                                val databaseId = app.getString(R.string.firestore_database_id)
+                                val firestoreDb = FirebaseFirestore.getInstance(databaseId)
+                                val cloudRepo = FirestoreSyncRepository(
+                                    db = firestoreDb,
+                                    database = app.container.database
+                                )
+                                FirestoreCloudSyncViewModel(
+                                    cloudRepo = cloudRepo,
+                                    appRepository = app.container.repository,
+                                    currentUserId = activeUser.uid
+                                )
+                            }
+                        }
+                    )
+                    val observedCloud by cloudVm.cloudConvocatoriasState.collectAsStateWithLifecycle()
+                    val observedSyncing by cloudVm.isSyncing.collectAsStateWithLifecycle()
+                    val observedMsg by cloudVm.syncMessage.collectAsStateWithLifecycle()
+
+                    LaunchedEffect(observedCloud) { cloudStateSnapshot = observedCloud }
+                    LaunchedEffect(observedSyncing) { isCloudSyncing = observedSyncing }
+                    DisposableEffect(cloudVm) {
+                        uploadCloudAction = { cloudVm.uploadPendingToCloud(silent = false) }
+                        restoreCloudAction = {
+                            cloudVm.restoreFromCloud(onRestored = { vm.refreshScheduleStatus() })
+                        }
+                        onDispose {
+                            uploadCloudAction = null
+                            restoreCloudAction = null
+                            cloudStateSnapshot = null
+                            isCloudSyncing = false
+                        }
+                    }
+
+                    LaunchedEffect(observedMsg) {
+                        val msg = observedMsg
+                        if (!msg.isNullOrBlank()) {
+                            snackbarHostState.showSnackbar(msg)
+                            cloudVm.clearSyncMessage()
+                        }
+                    }
+
+                    LaunchedEffect(
+                        activeUser.uid,
+                        state.convocatorias.size,
+                        state.preferences.autoFirestoreBackup
+                    ) {
+                        if (state.preferences.autoFirestoreBackup && state.convocatorias.isNotEmpty()) {
+                            cloudVm.uploadPendingToCloud(silent = true)
+                        }
+                    }
+                }
+            } else {
+                cloudStateSnapshot = null
+                isCloudSyncing = false
+                uploadCloudAction = null
+                restoreCloudAction = null
+            }
 
             LaunchedEffect(Unit) {
                 vm.checkUpdateOnAppOpen()
+                attemptAutoSignIn(
+                    context = this@MainActivity,
+                    credentialManager = credentialManager,
+                    onAuthSuccess = {},
+                    onUnauthenticated = {},
+                    scope = scope
+                )
             }
 
             DisposableEffect(lifecycleOwner) {
                 val observer = LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_RESUME) {
                         vm.onResumeFromSystemSettings()
+                        vm.checkUpdateOnResume()
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
@@ -187,6 +291,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenPdfArchive = vm::openPdfArchive,
                                 onSelectGlobalScope = vm::setGlobalSpecialtyScope,
                                 onOpenLocalPdf = vm::openLocalPdf,
+                                onOpenConvocatoriaPdf = vm::openConvocatoriaPdfOrUrl,
                                 onAskAi = vm::askAi,
                                 onGenerateAiDocument = vm::generateAiDocument,
                                 onShareAiDocument = vm::shareAiDocument,
@@ -225,8 +330,7 @@ class MainActivity : ComponentActivity() {
                                 onSelectColegio = vm::openColegioHistory,
                                 onExportCsv = vm::exportCsv,
                                 onOpenPdfForConv = { convId ->
-                                    val path = state.convocatorias.firstOrNull { it.id == convId }?.pdfLocalPath
-                                    if (!path.isNullOrBlank()) vm.openLocalPdf(path)
+                                    state.convocatorias.firstOrNull { it.id == convId }?.let(vm::openConvocatoriaPdfOrUrl)
                                 }
                             )
                             AppTab.MAPA -> MapaScreen(
@@ -239,7 +343,7 @@ class MainActivity : ComponentActivity() {
                             AppTab.HISTORICO -> HistoricoScreen(
                                 state = state,
                                 onSelectTab = vm::setHistoricoTab,
-                                onOpenLocalPdf = vm::openLocalPdf,
+                                onOpenConvocatoriaPdf = vm::openConvocatoriaPdfOrUrl,
                                 onShareLocalPdf = vm::shareLocalPdf,
                                 onReprocess = vm::reprocessConvocatoria,
                                 onSelectColegio = vm::openColegioHistory
@@ -256,7 +360,34 @@ class MainActivity : ComponentActivity() {
                                 onExportBackup = vm::exportBackupJson,
                                 onPickRestoreBackup = { backupPickerLauncher.launch(arrayOf("application/json", "text/*")) },
                                 onSyncGeo = vm::syncGeoCatalogs,
-                                onCheckUpdate = { src -> vm.checkForAppUpdate(manual = true, sourceOverride = src) }
+                                onClearLocalStorage = vm::clearLocalStorage,
+                                onCheckUpdate = { src -> vm.checkForAppUpdate(manual = true, sourceOverride = src) },
+                                cloudUserEmail = activeUser?.email ?: activeUser?.displayName ?: activeUser?.uid,
+                                cloudState = cloudStateSnapshot,
+                                isCloudSyncing = isCloudSyncing,
+                                onUploadToFirestore = { uploadCloudAction?.invoke() },
+                                onRestoreFromFirestore = { restoreCloudAction?.invoke() },
+                                onSignOutGoogle = {
+                                    signOutGoogle(
+                                        credentialManager = credentialManager,
+                                        scope = scope,
+                                        onSignOutComplete = {
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("Cuenta de Google desconectada.")
+                                            }
+                                        }
+                                    )
+                                },
+                                onCloudAuthSuccess = {
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Firestore conectado con tu cuenta de Google.")
+                                    }
+                                },
+                                onCloudAuthError = { msg ->
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar(msg)
+                                    }
+                                }
                             )
                         }
                     }
@@ -280,8 +411,7 @@ class MainActivity : ComponentActivity() {
                             onOpenMap = vm::focusCentroOnMap,
                             onEditLocation = vm::openCentroEditor,
                             onOpenPdfForConv = { convId ->
-                                val path = state.convocatorias.firstOrNull { it.id == convId }?.pdfLocalPath
-                                if (!path.isNullOrBlank()) vm.openLocalPdf(path)
+                                state.convocatorias.firstOrNull { it.id == convId }?.let(vm::openConvocatoriaPdfOrUrl)
                             }
                         )
                     }

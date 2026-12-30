@@ -23,7 +23,7 @@ enum class CvCityFilter(
         provinciaAliases = emptySet(),
         lat = 39.4699,
         lon = -0.3763,
-        defaultZoom = 13.0
+        defaultZoom = 13.4
     ),
     VALENCIA(
         label = "València (prov.)",
@@ -322,6 +322,16 @@ object ValenciaGeoCatalog {
         val actual = centroBarrio?.takeIf { it.isNotBlank() } ?: return false
         val actualKey = canonicalBarrioKey(actual)
         return selectedBarrios.any { canonicalBarrioKey(it) == actualKey }
+    }
+
+    /**
+     * Indica si un barrio concreto está marcado explícitamente en la selección de filtros.
+     * A diferencia de [barrioMatches], devuelve false cuando [selectedBarrios] está vacío.
+     */
+    fun isBarrioSelected(barrio: String?, selectedBarrios: Set<String>): Boolean {
+        if (selectedBarrios.isEmpty() || barrio.isNullOrBlank()) return false
+        val key = canonicalBarrioKey(barrio)
+        return selectedBarrios.any { canonicalBarrioKey(it) == key }
     }
 
     /**

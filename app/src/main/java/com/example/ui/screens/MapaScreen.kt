@@ -66,7 +66,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TriStateCheckbox
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -110,7 +112,7 @@ import org.osmdroid.views.overlay.Polygon
 import java.util.Locale
 
 private val VALENCIA_CENTER = GeoPoint(39.4699, -0.3763)
-private const val VALENCIA_DEFAULT_ZOOM = 12.6
+private const val VALENCIA_DEFAULT_ZOOM = 13.4
 private const val CV_OVERVIEW_ZOOM = 7.8
 
 private val COLOR_VACANTE_INT = android.graphics.Color.parseColor("#1E7E6C")
@@ -202,28 +204,39 @@ internal fun createIgnWmtsTileSource(
     }
 }
 
-internal val CARTO_VOYAGER_SOURCE = XYTileSource(
-    "CartoVoyager",
-    0, 20, 256, ".png",
-    arrayOf(
-        "https://a.basemaps.cartocdn.com/rastertiles/voyager/",
-        "https://b.basemaps.cartocdn.com/rastertiles/voyager/",
-        "https://c.basemaps.cartocdn.com/rastertiles/voyager/",
-        "https://d.basemaps.cartocdn.com/rastertiles/voyager/"
-    ),
-    "© OpenStreetMap contributors © CARTO"
+internal fun createEsriTileSource(
+    name: String,
+    serviceName: String,
+    attribution: String,
+    minZoom: Int = 2,
+    maxZoom: Int = 19
+): OnlineTileSourceBase = object : OnlineTileSourceBase(
+    name,
+    minZoom,
+    maxZoom,
+    256,
+    "",
+    arrayOf("https://server.arcgisonline.com/ArcGIS/rest/services/$serviceName/MapServer/tile/"),
+    attribution
+) {
+    override fun getTileURLString(pMapTileIndex: Long): String {
+        val z = MapTileIndex.getZoom(pMapTileIndex)
+        val x = MapTileIndex.getX(pMapTileIndex)
+        val y = MapTileIndex.getY(pMapTileIndex)
+        return "${baseUrl}$z/$y/$x"
+    }
+}
+
+internal val ESRI_STREET_SOURCE: OnlineTileSourceBase = createEsriTileSource(
+    name = "EsriWorldStreetMap",
+    serviceName = "World_Street_Map",
+    attribution = "Tiles © Esri"
 )
 
-internal val CARTO_POSITRON_SOURCE = XYTileSource(
-    "CartoPositron",
-    0, 20, 256, ".png",
-    arrayOf(
-        "https://a.basemaps.cartocdn.com/rastertiles/light_all/",
-        "https://b.basemaps.cartocdn.com/rastertiles/light_all/",
-        "https://c.basemaps.cartocdn.com/rastertiles/light_all/",
-        "https://d.basemaps.cartocdn.com/rastertiles/light_all/"
-    ),
-    "© OpenStreetMap contributors © CARTO"
+internal val ESRI_TOPO_SOURCE: OnlineTileSourceBase = createEsriTileSource(
+    name = "EsriWorldTopoMap",
+    serviceName = "World_Topo_Map",
+    attribution = "Tiles © Esri"
 )
 
 internal val IGN_TODO_SOURCE: OnlineTileSourceBase = createIgnWmtsTileSource(
@@ -253,7 +266,7 @@ fun MapaScreen(
     modifier: Modifier = Modifier
 ) {
     var mapFilter by remember { mutableStateOf(MapFilterState()) }
-    var baseLayer by remember { mutableStateOf(MapBaseLayer.CARTO_VOYAGER) }
+    var baseLayer by remember { mutableStateOf(MapBaseLayer.ESRI_STREET) }
     var showBarriosOverlay by remember { mutableStateOf(true) }
     var showPendingList by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
@@ -393,15 +406,22 @@ fun MapaScreen(
     }
 
     val context = LocalContext.current
+    var hasFocusedFromSheet by remember { mutableStateOf(false) }
     val mapView = remember {
         MapView(context).apply {
-            setTileSource(CARTO_VOYAGER_SOURCE)
+            setTileSource(ESRI_STREET_SOURCE)
             setMultiTouchControls(true)
             setBuiltInZoomControls(false)
             minZoomLevel = 6.5
             maxZoomLevel = 19.0
             controller.setZoom(VALENCIA_DEFAULT_ZOOM)
             controller.setCenter(VALENCIA_CENTER)
+            addOnFirstLayoutListener { _, _, _, _, _ ->
+                if (!hasFocusedFromSheet) {
+                    controller.setZoom(VALENCIA_DEFAULT_ZOOM)
+                    controller.setCenter(VALENCIA_CENTER)
+                }
+            }
         }
     }
 
@@ -413,6 +433,7 @@ fun MapaScreen(
         showPendingList = false
         selectedPinCodigo = target.codigo
         if (lat != null && lon != null) {
+            hasFocusedFromSheet = true
             mapView.controller.animateTo(GeoPoint(lat, lon), 15.5, 450L)
         }
         onConsumeMapFocus()
@@ -501,10 +522,10 @@ fun MapaScreen(
                 factory = { mapView },
                 update = { mv ->
                     val desiredSource = when (baseLayer) {
-                        MapBaseLayer.CARTO_VOYAGER -> CARTO_VOYAGER_SOURCE
-                        MapBaseLayer.CARTO_POSITRON -> CARTO_POSITRON_SOURCE
-                        MapBaseLayer.OSM_STANDARD -> TileSourceFactory.MAPNIK
+                        MapBaseLayer.ESRI_STREET -> ESRI_STREET_SOURCE
+                        MapBaseLayer.ESRI_TOPO -> ESRI_TOPO_SOURCE
                         MapBaseLayer.IGN_TODO -> IGN_TODO_SOURCE
+                        MapBaseLayer.OSM_STANDARD -> TileSourceFactory.MAPNIK
                         MapBaseLayer.PNOA_SATELITE -> IGN_PNOA_SOURCE
                     }
                     if (mv.tileProvider.tileSource.name() != desiredSource.name()) {
@@ -517,7 +538,7 @@ fun MapaScreen(
                     if (showBarriosOverlay && urbanBarriosPolygons.isNotEmpty()) {
                         urbanBarriosPolygons.forEach { barrio ->
                             val canonicalName = ValenciaGeoCatalog.canonicalUrbanBarrioLabel(barrio.nombre) ?: barrio.nombre
-                            val isSelected = ValenciaGeoCatalog.barrioMatches(canonicalName, mapFilter.barrios)
+                            val isSelected = ValenciaGeoCatalog.isBarrioSelected(canonicalName, mapFilter.barrios)
                             barrio.rings.forEach { ring ->
                                 if (ring.size < 3) return@forEach
                                 val poly = Polygon(mv).apply {
@@ -542,7 +563,7 @@ fun MapaScreen(
                                         val nextBarrios = if (matched != null) {
                                             mapFilter.barrios - matched
                                         } else {
-                                            setOf(canonicalName)
+                                            mapFilter.barrios + canonicalName
                                         }
                                         mapFilter = mapFilter.copy(
                                             barrios = nextBarrios,
@@ -1396,6 +1417,29 @@ private fun MapFilterSheet(
             }
 
             if (availableBarrios.isNotEmpty()) {
+                val selectedBarrioKeys = filter.barrios.map { ValenciaGeoCatalog.canonicalBarrioKey(it) }.toSet()
+                val selectedAvailableCount = availableBarrios.count {
+                    ValenciaGeoCatalog.canonicalBarrioKey(it) in selectedBarrioKeys
+                }
+                val allBarriosSelected = selectedAvailableCount == availableBarrios.size
+                val toggleAllBarriosState = when {
+                    selectedAvailableCount == 0 -> ToggleableState.Off
+                    allBarriosSelected -> ToggleableState.On
+                    else -> ToggleableState.Indeterminate
+                }
+                val onToggleAllBarrios = {
+                    val nextBarrios = if (allBarriosSelected) emptySet() else availableBarrios.toSet()
+                    val nextCities = if (nextBarrios.isNotEmpty() && filter.cities.isNotEmpty() &&
+                        CvCityFilter.VALENCIA_CIUDAD !in filter.cities &&
+                        CvCityFilter.VALENCIA !in filter.cities
+                    ) {
+                        setOf(CvCityFilter.VALENCIA_CIUDAD)
+                    } else {
+                        filter.cities
+                    }
+                    onChange(filter.copy(cities = nextCities, barrios = nextBarrios))
+                }
+
                 HorizontalDivider()
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1406,7 +1450,7 @@ private fun MapFilterSheet(
                         Text(
                             text = buildString {
                                 append("Barrios de València ciudad (${availableBarrios.size})")
-                                if (filter.barrios.isNotEmpty()) append(" · ${filter.barrios.size} sel.")
+                                if (selectedAvailableCount > 0) append(" · $selectedAvailableCount sel.")
                             },
                             style = MaterialTheme.typography.titleSmall
                         )
@@ -1417,9 +1461,45 @@ private fun MapFilterSheet(
                         )
                     }
                     if (filter.barrios.isNotEmpty()) {
-                        TextButton(onClick = { onChange(filter.copy(barrios = emptySet())) }) {
-                            Text("Quitar")
+                        TextButton(
+                            onClick = { onChange(filter.copy(barrios = emptySet())) },
+                            modifier = Modifier.testTag("map_barrios_clear_all")
+                        ) {
+                            Text("Desmarcar todos")
                         }
+                    }
+                }
+                Surface(
+                    onClick = onToggleAllBarrios,
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("map_barrios_toggle_all")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TriStateCheckbox(
+                            state = toggleAllBarriosState,
+                            onClick = onToggleAllBarrios
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (allBarriosSelected) "Desmarcar todos los barrios" else "Marcar todos los barrios (${availableBarrios.size})",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = if (selectedAvailableCount == 0) "Todos visibles" else "$selectedAvailableCount/${availableBarrios.size}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
                 OutlinedTextField(
@@ -1454,7 +1534,7 @@ private fun MapFilterSheet(
                         filteredBarrios.forEach { barrio ->
                             val key = ValenciaGeoCatalog.canonicalBarrioKey(barrio)
                             val count = barrioCounts[key] ?: 0
-                            val sel = ValenciaGeoCatalog.barrioMatches(barrio, filter.barrios)
+                            val sel = ValenciaGeoCatalog.isBarrioSelected(barrio, filter.barrios)
                             FilterChip(
                                 selected = sel,
                                 onClick = {
@@ -1669,7 +1749,7 @@ private fun MapLayersSheet(
                 Text("Actualizar colegios y barrios")
             }
             Text(
-                text = "Mapas gratuitos sin clave API: © CARTO, © OpenStreetMap contributors e IGN España / PNOA (CC BY 4.0 scne.es).",
+                text = "Mapas gratuitos sin clave API: © Esri, © OpenStreetMap contributors e IGN España / PNOA (CC BY 4.0 scne.es).",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

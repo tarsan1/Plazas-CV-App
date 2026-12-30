@@ -15,9 +15,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Backup
+import androidx.compose.material.icons.outlined.CloudDone
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Restore
@@ -53,6 +58,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.BuildConfig
+import com.example.data.cloud.CloudSyncUiState
+import com.example.data.cloud.ConvocatoriaCloudDoc
 import com.example.data.db.EspecialidadEquivalenciaEntity
 import com.example.data.db.FestivoEntity
 import com.example.data.holidays.MadridTime
@@ -61,6 +68,7 @@ import com.example.data.model.SpecialtyGroup
 import com.example.data.model.ThemeMode
 import com.example.data.update.UpdateUiState
 import com.example.ui.MainUiState
+import com.example.ui.auth.GoogleSignInButton
 import com.example.ui.theme.BadgeError
 import com.example.ui.theme.BadgeVacante
 import com.example.ui.theme.BadgeWarning
@@ -81,7 +89,16 @@ fun AjustesScreen(
     onExportBackup: () -> Unit,
     onPickRestoreBackup: () -> Unit,
     onSyncGeo: () -> Unit = {},
+    onClearLocalStorage: () -> Unit = {},
     onCheckUpdate: (String) -> Unit = {},
+    cloudUserEmail: String? = null,
+    cloudState: CloudSyncUiState<List<ConvocatoriaCloudDoc>>? = null,
+    isCloudSyncing: Boolean = false,
+    onUploadToFirestore: () -> Unit = {},
+    onRestoreFromFirestore: () -> Unit = {},
+    onSignOutGoogle: () -> Unit = {},
+    onCloudAuthSuccess: () -> Unit = {},
+    onCloudAuthError: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val p = state.preferences
@@ -117,10 +134,191 @@ fun AjustesScreen(
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                 ToggleRow(
                     title = "Leer estado desde GitHub al comprobar",
-                    subtitle = "Al pulsar «Comprobar ahora» consulta primero el archivo latest.json publicado por GitHub Actions antes de acceder a la web de la GVA.",
+                    subtitle = "Al pulsar «Comprobar ahora» consulta primero el listado ligero en GitHub antes de acceder a la web de la GVA.",
                     checked = p.useServerFeed,
                     onCheckedChange = { v -> onUpdatePrefs { it.copy(useServerFeed = v) } }
                 )
+            }
+        }
+
+        // 1b. Firestore Cloud Database (Free Spark Plan) & Local trimmed PDFs
+        item {
+            SettingsCard("Base de datos en Firebase Firestore (Plan gratuito)") {
+                Text(
+                    "Los datos semanales se guardan únicamente con las 4 especialidades (120, 121, 128 y 153/156) y se respaldan en tu base de datos Firebase Firestore (plan Spark gratuito). Conecta tu cuenta de Google para sincronizar tus convocatorias en la nube:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                if (cloudUserEmail == null) {
+                    GoogleSignInButton(
+                        label = "Iniciar sesión con Google (opcional)",
+                        onAuthSuccess = onCloudAuthSuccess,
+                        onAuthError = onCloudAuthError
+                    )
+                } else {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    Icons.Outlined.CloudDone,
+                                    contentDescription = null,
+                                    tint = BadgeVacante,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    "Conectada: $cloudUserEmail",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            when (cloudState) {
+                                is CloudSyncUiState.Loading, null -> {
+                                    Text(
+                                        "Consultando convocatorias guardadas en Firestore…",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                is CloudSyncUiState.Error -> {
+                                    Text(
+                                        cloudState.message,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = BadgeError
+                                    )
+                                }
+                                is CloudSyncUiState.Success -> {
+                                    val totalCloudPlazas = cloudState.data.sumOf { it.matchingRowsExtracted }
+                                    Text(
+                                        "Guardadas en tu Firestore: ${cloudState.data.size} convocatorias ($totalCloudPlazas plazas de las 4 especialidades)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    ToggleRow(
+                        title = "Guardar automáticamente en Firestore",
+                        subtitle = "Cada vez que entre una convocatoria nueva, la sube por lotes a Firestore sin gastar apenas cuota gratuita.",
+                        checked = p.autoFirestoreBackup,
+                        onCheckedChange = { v -> onUpdatePrefs { it.copy(autoFirestoreBackup = v) } }
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onUploadToFirestore,
+                            enabled = !isCloudSyncing,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("firestore_upload_button")
+                        ) {
+                            if (isCloudSyncing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
+                                Icon(Icons.Outlined.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Subir")
+                        }
+                        FilledTonalButton(
+                            onClick = onRestoreFromFirestore,
+                            enabled = !isCloudSyncing,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("firestore_restore_button")
+                        ) {
+                            Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Restaurar")
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onSignOutGoogle,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("google_sign_out_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Outlined.Logout, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Desconectar cuenta de Google")
+                    }
+                }
+            }
+        }
+
+        // 1c. Local trimmed PDFs & GitHub archive
+        item {
+            SettingsCard("PDFs recortados y espacio en el móvil") {
+                val usage = state.storageUsage
+                Text(
+                    "Al procesar un PDF, se descartan todas las hojas de otras especialidades y solo se conserva un PDF ligero con las hojas donde salen tus 4 especialidades (120, 121, 128, 153/156).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            "Espacio ocupado ahora en este móvil",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            "${usage.localPdfCount} PDFs recortados (${formatBytesLabel(usage.localPdfBytes)}) · Caché mapa y temporales (${formatBytesLabel(usage.mapCacheBytes + usage.tempCacheBytes)})",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                ToggleRow(
+                    title = "Conservar solo el último PDF recortado",
+                    subtitle = "Actívalo si prefieres borrar automáticamente los PDFs de semanas anteriores y quedarte únicamente con sus datos en la base de datos.",
+                    checked = p.keepOnlyLatestLocalPdf,
+                    onCheckedChange = { v -> onUpdatePrefs { it.copy(keepOnlyLatestLocalPdf = v) } }
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onClearLocalStorage,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("clear_local_storage_button")
+                ) {
+                    Icon(Icons.Outlined.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Vaciar PDFs locales y caché del móvil")
+                }
             }
         }
 
@@ -456,7 +654,7 @@ fun AjustesScreen(
         item {
             SettingsCard("Privacidad, coste cero y licencias") {
                 Text(
-                    "Sin registro, sin cuentas, sin publicidad, sin servidores propios y sin pagos. Tus PDFs y datos se guardan localmente en este teléfono. El asistente de voz y texto en Inicio usa Firebase AI Logic (Gemini gratuito, sin API key).",
+                    "100% gratuita: sin publicidad ni suscripciones. Puedes usar toda la app sin registro; si activas la copia en Firebase Firestore (plan gratuito Spark), solo inicia sesión con Google para proteger tu biblioteca privada. De los PDFs solo se guardan las hojas con plazas de tus 4 especialidades.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -553,5 +751,15 @@ private fun ToggleRow(
         }
         Spacer(modifier = Modifier.width(8.dp))
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+private fun formatBytesLabel(bytes: Long): String {
+    if (bytes <= 0L) return "0 KB"
+    val kb = bytes / 1024.0
+    return if (kb < 1024.0) {
+        String.format(java.util.Locale.forLanguageTag("es-ES"), "%.0f KB", kb)
+    } else {
+        String.format(java.util.Locale.forLanguageTag("es-ES"), "%.1f MB", kb / 1024.0)
     }
 }

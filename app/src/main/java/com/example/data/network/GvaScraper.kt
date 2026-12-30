@@ -2,8 +2,12 @@ package com.example.data.network
 
 import android.content.Context
 import com.example.data.holidays.MadridTime
+import com.example.data.model.ItineranteCentro
+import com.example.data.pdf.ExtractedPlaza
+import com.example.data.pdf.GvaPdfExtractor
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.io.File
@@ -52,11 +56,43 @@ sealed class RemoteFeedResult {
         val etag: String? = null,
         val lastModified: String? = null,
         val contentLength: Long = -1L,
-        val feedEtag: String? = null
+        val feedEtag: String? = null,
+        val archiveDataPath: String? = null
     ) : RemoteFeedResult()
     data class NotFound(val reason: String, val feedEtag: String? = null) : RemoteFeedResult()
     data class Unavailable(val reason: String) : RemoteFeedResult()
 }
+
+data class RemoteArchiveEntry(
+    val sha256: String,
+    val fechaAdjudicacion: String,
+    val fechaDocumento: String,
+    val titulo: String,
+    val pdfUrl: String,
+    val fileName: String,
+    val pageCount: Int,
+    val usefulPageCount: Int,
+    val totalRowsInPdf: Int,
+    val matchingRowsExtracted: Int,
+    val dataPath: String,
+    val etag: String? = null,
+    val lastModified: String? = null
+)
+
+data class RemoteArchiveDocument(
+    val sha256: String,
+    val fechaAdjudicacion: String,
+    val fechaDocumento: String,
+    val titulo: String,
+    val pdfUrl: String,
+    val fileName: String,
+    val pageCount: Int,
+    val usefulPageCount: Int,
+    val totalRowsInPdf: Int,
+    val etag: String? = null,
+    val lastModified: String? = null,
+    val plazas: List<ExtractedPlaza>
+)
 
 class GvaScraper(
     private val context: Context? = null,
@@ -163,6 +199,7 @@ class GvaScraper(
             val etag = obj.optString("etag").takeIf { it.isNotBlank() }
             val lastMod = obj.optString("lastModified").takeIf { it.isNotBlank() }
             val contentLength = obj.optLong("contentLength", -1L)
+            val archiveDataPath = sanitizeArchivePath(obj.optString("archiveDataPath"))
 
             RemoteFeedResult.Found(
                 link = DiscoveredPdfLink(
@@ -174,11 +211,194 @@ class GvaScraper(
                 etag = etag,
                 lastModified = lastMod,
                 contentLength = contentLength,
-                feedEtag = feedEtag
+                feedEtag = feedEtag,
+                archiveDataPath = archiveDataPath
             )
         } catch (e: Exception) {
             RemoteFeedResult.Unavailable("JSON del feed inválido: ${e.message ?: "error"}")
         }
+    }
+
+    fun fetchArchiveIndex(indexUrl: String = DEFAULT_ARCHIVE_INDEX_URL): Result<List<RemoteArchiveEntry>> {
+        if (!indexUrl.startsWith("https://", ignoreCase = true)) {
+            return Result.failure(IllegalArgumentException("URL de archivo no HTTPS."))
+        }
+        val req = Request.Builder()
+            .url(indexUrl)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json")
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return Result.failure(IllegalStateException("Archivo remoto no disponible (HTTP ${resp.code})."))
+                }
+                val body = resp.body?.string().orEmpty()
+                Result.success(parseArchiveIndexJson(body))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun fetchArchiveDocument(dataPathOrUrl: String): Result<RemoteArchiveDocument> {
+        val url = if (dataPathOrUrl.startsWith("https://", ignoreCase = true)) {
+            dataPathOrUrl
+        } else {
+            val rel = sanitizeArchivePath(dataPathOrUrl)
+                ?: return Result.failure(IllegalArgumentException("Ruta de archivo inválida."))
+            "$GITHUB_FEED_BASE_URL/$rel"
+        }
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json")
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return Result.failure(IllegalStateException("Documento archivado no disponible (HTTP ${resp.code})."))
+                }
+                val body = resp.body?.string().orEmpty()
+                Result.success(parseArchiveDocumentJson(body))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    internal fun parseArchiveIndexJson(jsonText: String): List<RemoteArchiveEntry> {
+        val clean = jsonText.trim().removePrefix("\uFEFF")
+        if (clean.isEmpty()) return emptyList()
+        val root = JSONObject(clean)
+        val arr = root.optJSONArray("items") ?: return emptyList()
+        val list = mutableListOf<RemoteArchiveEntry>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val sha = o.optString("sha256").trim()
+            val dataPath = sanitizeArchivePath(o.optString("dataPath")) ?: continue
+            val fechaAdj = o.optString("fechaAdjudicacion").trim()
+            if (sha.isBlank() || fechaAdj.isBlank()) continue
+            list.add(
+                RemoteArchiveEntry(
+                    sha256 = sha,
+                    fechaAdjudicacion = fechaAdj,
+                    fechaDocumento = o.optString("fechaDocumento").ifBlank { fechaAdj },
+                    titulo = o.optString("titulo").ifBlank {
+                        "Adjudicación continua ${MadridTime.formatDisplayDate(fechaAdj)}"
+                    },
+                    pdfUrl = o.optString("pdfUrl").trim(),
+                    fileName = o.optString("fileName").ifBlank { "pue_prov.pdf" },
+                    pageCount = o.optInt("pageCount", 0),
+                    usefulPageCount = o.optInt("usefulPageCount", 0),
+                    totalRowsInPdf = o.optInt("totalRowsInPdf", 0),
+                    matchingRowsExtracted = o.optInt("matchingRowsExtracted", 0),
+                    dataPath = dataPath,
+                    etag = o.optString("etag").takeIf { it.isNotBlank() },
+                    lastModified = o.optString("lastModified").takeIf { it.isNotBlank() }
+                )
+            )
+        }
+        return list
+    }
+
+    internal fun parseArchiveDocumentJson(jsonText: String): RemoteArchiveDocument {
+        val root = JSONObject(jsonText.trim().removePrefix("\uFEFF"))
+        val sha = root.getString("sha256").trim()
+        val fechaAdj = root.getString("fechaAdjudicacion").trim()
+        val fechaDoc = root.optString("fechaDocumento").ifBlank { fechaAdj }
+        val titulo = root.optString("titulo").ifBlank {
+            "Adjudicación continua ${MadridTime.formatDisplayDate(fechaAdj)}"
+        }
+        val pdfUrl = root.optString("pdfUrl").trim()
+        val fileName = root.optString("fileName").ifBlank { "pue_prov.pdf" }
+        val pageCount = root.optInt("pageCount", 0)
+        val usefulPageCount = root.optInt("usefulPageCount", 0)
+        val totalRows = root.optInt("totalRowsInPdf", 0)
+        val etag = root.optString("etag").takeIf { it.isNotBlank() }
+        val lastModified = root.optString("lastModified").takeIf { it.isNotBlank() }
+        val plazasArr = root.optJSONArray("plazas") ?: JSONArray()
+
+        val plazas = mutableListOf<ExtractedPlaza>()
+        for (i in 0 until plazasArr.length()) {
+            val o = plazasArr.optJSONObject(i) ?: continue
+            val grupo = o.optString("g").ifBlank { o.optString("especialidadGrupo") }
+            val espCod = o.optString("ec").ifBlank { o.optString("especialidadCodigo") }
+            if (grupo.isBlank() || espCod.isBlank()) continue
+            val espNom = o.optString("en").ifBlank { o.optString("especialidadNombre") }
+            val cuerpo = o.optString("cu").ifBlank { o.optString("cuerpo") }
+            val prov = o.optString("pr").ifBlank { o.optString("provincia") }
+            val loc = o.optString("lo").ifBlank { o.optString("localidad") }
+            val ped = o.optString("pe").ifBlank { o.optString("pedania") }
+            val cc = o.optString("cc").ifBlank { o.optString("centroCodigo") }
+            val cn = o.optString("cn").ifBlank { o.optString("centroNombre") }
+            val lloc = o.optString("ll").ifBlank { o.optString("lloc") }
+            val horasRaw = o.optString("hr").ifBlank { o.optString("horasRaw") }
+            val horas = if (o.has("h")) o.optDouble("h", 23.0) else o.optDouble("horas", 23.0)
+            val horasInf = if (o.has("hi")) o.optBoolean("hi", false) else o.optBoolean("horasInferidaCompleta", false)
+            val reqLing = o.optString("rl").ifBlank { o.optString("reqLing") }
+            val iti = if (o.has("it")) o.optBoolean("it", false) else o.optBoolean("itinerante", false)
+            val itiJson = o.optString("itd").ifBlank { o.optString("itineranteDetalleJson", "[]") }
+            val obs = o.optString("ob").ifBlank { o.optString("observaciones") }
+            val tipo = o.optString("tp").ifBlank { o.optString("tipoPlaza", "SIN ESPECIFICAR") }
+            val sust = if (o.has("su")) o.optBoolean("su", false) else o.optBoolean("esSustitucionConfirmada", false)
+            val page = if (o.has("pg")) o.optInt("pg", 0) else o.optInt("pdfPage", 0)
+            val rowNum = if (o.has("rn")) o.optInt("rn", i + 1) else o.optInt("pdfRowNumber", i + 1)
+            val fa = o.optString("fa").ifBlank { o.optString("fechaAdjudicacion", fechaAdj) }
+            val dedup = o.optString("dk").ifBlank { o.optString("dedupKey") }
+                .ifBlank { "$fa|$grupo|$espCod|$cc|$lloc|$i" }
+
+            plazas.add(
+                ExtractedPlaza(
+                    especialidadGrupo = grupo,
+                    especialidadCodigo = espCod,
+                    especialidadNombre = espNom,
+                    cuerpo = cuerpo,
+                    provincia = prov,
+                    localidad = loc,
+                    pedania = ped,
+                    centroCodigo = cc,
+                    centroNombre = cn,
+                    lloc = lloc,
+                    horasRaw = horasRaw,
+                    horas = horas,
+                    horasInferidaCompleta = horasInf,
+                    reqLing = reqLing,
+                    itinerante = iti,
+                    itineranteCentros = GvaPdfExtractor.parseItineranteJson(itiJson),
+                    observaciones = obs,
+                    tipoPlaza = tipo,
+                    esSustitucionConfirmada = sust,
+                    pdfPage = page,
+                    pdfRowNumber = rowNum,
+                    fechaAdjudicacion = fa,
+                    dedupKey = dedup
+                )
+            )
+        }
+
+        return RemoteArchiveDocument(
+            sha256 = sha,
+            fechaAdjudicacion = fechaAdj,
+            fechaDocumento = fechaDoc,
+            titulo = titulo,
+            pdfUrl = pdfUrl,
+            fileName = fileName,
+            pageCount = pageCount,
+            usefulPageCount = usefulPageCount,
+            totalRowsInPdf = totalRows,
+            etag = etag,
+            lastModified = lastModified,
+            plazas = plazas
+        )
+    }
+
+    private fun sanitizeArchivePath(raw: String?): String? {
+        val clean = raw?.trim()?.removePrefix("/") ?: return null
+        if (clean.isEmpty() || clean.contains("..") || !clean.startsWith("archive/") || !clean.endsWith(".json")) {
+            return null
+        }
+        return clean
     }
 
     /**
@@ -371,8 +591,10 @@ class GvaScraper(
     companion object {
         const val OFFICIAL_PAGE_URL =
             "https://ceice.gva.es/es/web/rrhh-educacion/convocatoria-y-peticion-telematica"
-        const val DEFAULT_SERVER_FEED_URL =
-            "https://raw.githubusercontent.com/tarsan1/Plazas-CV-App/gva-feed/latest.json"
+        const val GITHUB_FEED_BASE_URL =
+            "https://raw.githubusercontent.com/tarsan1/Plazas-CV-App/gva-feed"
+        const val DEFAULT_SERVER_FEED_URL = "$GITHUB_FEED_BASE_URL/latest.json"
+        const val DEFAULT_ARCHIVE_INDEX_URL = "$GITHUB_FEED_BASE_URL/archive/index.json"
         private const val USER_AGENT = "PlazasDocentesCV-Android/1.0 (uso personal no comercial)"
 
         private val FORBIDDEN_TEXT_TERMS = listOf(

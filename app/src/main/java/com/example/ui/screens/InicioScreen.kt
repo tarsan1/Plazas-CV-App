@@ -73,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import com.example.ai.AiQueryUiState
 import com.example.ai.AssistantAction
 import com.example.ai.AssistantActionType
+import com.example.data.db.ConvocatoriaEntity
 import com.example.data.holidays.MadridTime
 import com.example.data.model.GlobalSpecialtyScope
 import com.example.ui.AppTab
@@ -93,6 +94,7 @@ fun InicioScreen(
     onOpenPdfArchive: () -> Unit = {},
     onSelectGlobalScope: (GlobalSpecialtyScope) -> Unit = {},
     onOpenLocalPdf: (String) -> Unit,
+    onOpenConvocatoriaPdf: (ConvocatoriaEntity) -> Unit = { onOpenLocalPdf(it.pdfLocalPath) },
     onAskAi: (String) -> Unit = {},
     onGenerateAiDocument: (String) -> Unit = {},
     onShareAiDocument: (String, String, String) -> Unit = { _, _, _ -> },
@@ -352,16 +354,16 @@ fun InicioScreen(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Ver plazas", maxLines = 1)
                             }
-                            if (latestConv.pdfLocalPath.isNotBlank()) {
+                            if (latestConv.pdfLocalPath.isNotBlank() || latestConv.pdfUrl.isNotBlank()) {
                                 OutlinedButton(
-                                    onClick = { onOpenLocalPdf(latestConv.pdfLocalPath) },
+                                    onClick = { onOpenConvocatoriaPdf(latestConv) },
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(48.dp)
                                 ) {
                                     Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Abrir PDF", maxLines = 1)
+                                    Text(if (latestConv.pdfLocalPath.isNotBlank()) "Abrir PDF" else "PDF web", maxLines = 1)
                                 }
                             }
                         }

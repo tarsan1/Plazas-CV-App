@@ -178,18 +178,18 @@ class ScraperAndGeoTest {
     @Test
     fun buildsKeylessFreeMapTileUrlsWithoutApiKey() {
         val idx = org.osmdroid.util.MapTileIndex.getTileIndex(13, 4087, 3117)
-        val voyagerUrl = com.example.ui.screens.CARTO_VOYAGER_SOURCE.getTileURLString(idx)
-        val positronUrl = com.example.ui.screens.CARTO_POSITRON_SOURCE.getTileURLString(idx)
+        val streetUrl = com.example.ui.screens.ESRI_STREET_SOURCE.getTileURLString(idx)
+        val topoUrl = com.example.ui.screens.ESRI_TOPO_SOURCE.getTileURLString(idx)
         val todoUrl = com.example.ui.screens.IGN_TODO_SOURCE.getTileURLString(idx)
         val pnoaUrl = com.example.ui.screens.IGN_PNOA_SOURCE.getTileURLString(idx)
 
-        listOf(voyagerUrl, positronUrl).forEach { url ->
-            assertTrue("CARTO tile URL must be HTTPS: $url", url.startsWith("https://"))
-            assertTrue("CARTO tile URL must be keyless: $url", !url.contains("key=", ignoreCase = true))
-            assertTrue("CARTO tile URL must contain z/x/y: $url", url.contains("/13/4087/3117.png"))
+        listOf(streetUrl, topoUrl).forEach { url ->
+            assertTrue("Esri tile URL must be HTTPS: $url", url.startsWith("https://server.arcgisonline.com/"))
+            assertTrue("Esri tile URL must be keyless: $url", !url.contains("key=", ignoreCase = true) && !url.contains("token=", ignoreCase = true))
+            assertTrue("Esri tile URL must use z/y/x order: $url", url.endsWith("/tile/13/3117/4087"))
         }
-        assertTrue(voyagerUrl.contains("/rastertiles/voyager/"))
-        assertTrue(positronUrl.contains("/rastertiles/light_all/"))
+        assertTrue(streetUrl.contains("/World_Street_Map/"))
+        assertTrue(topoUrl.contains("/World_Topo_Map/"))
 
         listOf(todoUrl, pnoaUrl).forEach { url ->
             assertTrue("Must be HTTPS: $url", url.startsWith("https://www.ign.es/wmts/"))
@@ -288,5 +288,101 @@ class ScraperAndGeoTest {
 
         val forbiddenJson = """{ "status": "FOUND", "pdfUrl": "https://ceice.gva.es/261229_adj_def.pdf" }"""
         assertTrue(scraper.parseRemoteFeedJson(forbiddenJson) is com.example.data.network.RemoteFeedResult.Unavailable)
+    }
+
+    @Test
+    fun parsesArchiveDataPathIndexAndDocumentJsonWithoutPdfDownload() {
+        val scraper = GvaScraper()
+        val feedWithArchive = """
+            {
+              "status": "FOUND",
+              "pdfUrl": "https://ceice.gva.es/documents/1/2/261229_pue_prov.pdf",
+              "fileName": "261229_pue_prov.pdf",
+              "archiveDataPath": "archive/2026-12-29_abc1234567.json"
+            }
+        """.trimIndent()
+        val feedRes = scraper.parseRemoteFeedJson(feedWithArchive) as com.example.data.network.RemoteFeedResult.Found
+        assertEquals("archive/2026-12-29_abc1234567.json", feedRes.archiveDataPath)
+
+        val unsafeArchive = """
+            {
+              "status": "FOUND",
+              "pdfUrl": "https://ceice.gva.es/documents/1/2/261229_pue_prov.pdf",
+              "archiveDataPath": "../secrets.json"
+            }
+        """.trimIndent()
+        val unsafeRes = scraper.parseRemoteFeedJson(unsafeArchive) as com.example.data.network.RemoteFeedResult.Found
+        assertNull(unsafeRes.archiveDataPath)
+
+        val indexJson = """
+            {
+              "schemaVersion": 1,
+              "items": [
+                {
+                  "sha256": "abc1234567890",
+                  "fechaAdjudicacion": "2026-12-29",
+                  "fechaDocumento": "2026-12-28",
+                  "titulo": "Adjudicación continua 29/12/2026",
+                  "pdfUrl": "https://ceice.gva.es/documents/1/2/261229_pue_prov.pdf",
+                  "fileName": "261229_pue_prov.pdf",
+                  "pageCount": 10,
+                  "usefulPageCount": 4,
+                  "totalRowsInPdf": 200,
+                  "matchingRowsExtracted": 1,
+                  "dataPath": "archive/2026-12-29_abc1234567.json"
+                }
+              ]
+            }
+        """.trimIndent()
+        val entries = scraper.parseArchiveIndexJson(indexJson)
+        assertEquals(1, entries.size)
+        assertEquals("abc1234567890", entries[0].sha256)
+        assertEquals("archive/2026-12-29_abc1234567.json", entries[0].dataPath)
+
+        val docJson = """
+            {
+              "schemaVersion": 1,
+              "sha256": "abc1234567890",
+              "fechaAdjudicacion": "2026-12-29",
+              "fechaDocumento": "2026-12-28",
+              "titulo": "Adjudicación continua 29/12/2026",
+              "pdfUrl": "https://ceice.gva.es/documents/1/2/261229_pue_prov.pdf",
+              "pageCount": 10,
+              "usefulPageCount": 4,
+              "totalRowsInPdf": 200,
+              "plazas": [
+                {
+                  "g": "PRIMARIA",
+                  "ec": "128",
+                  "en": "EDUCACIÓN PRIMARIA",
+                  "cu": "CUERPO DE MAESTROS",
+                  "pr": "València",
+                  "lo": "VALÈNCIA",
+                  "pe": "",
+                  "cc": "46023900",
+                  "cn": "CEIP MARE NOSTRUM",
+                  "ll": "123456",
+                  "hr": "23,0",
+                  "h": 23.0,
+                  "hi": false,
+                  "rl": "VAL",
+                  "it": false,
+                  "itd": "[]",
+                  "ob": "",
+                  "tp": "VACANTE",
+                  "su": false,
+                  "pg": 3,
+                  "rn": 15,
+                  "fa": "2026-12-29",
+                  "dk": "2026-12-29|PRIMARIA|128|46023900|123456|23.00|VAL|VACANTE"
+                }
+              ]
+            }
+        """.trimIndent()
+        val doc = scraper.parseArchiveDocumentJson(docJson)
+        assertEquals(1, doc.plazas.size)
+        assertEquals("PRIMARIA", doc.plazas[0].especialidadGrupo)
+        assertEquals("46023900", doc.plazas[0].centroCodigo)
+        assertEquals(23.0, doc.plazas[0].horas, 0.01)
     }
 }

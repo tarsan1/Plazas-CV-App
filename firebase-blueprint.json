@@ -1,0 +1,149 @@
+{
+  "entities": {
+    "ConvocatoriaCloudDoc": {
+      "title": "ConvocatoriaCloudDoc",
+      "description": "Metadata summary of a processed GVA adjudication PDF stored per authenticated user in Firestore Spark free tier.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID owning this backed-up convocatoria."
+        },
+        "sha256": {
+          "type": "string",
+          "description": "SHA-256 hash of the original GVA PDF."
+        },
+        "fechaAdjudicacion": {
+          "type": "string",
+          "description": "Adjudication ISO date (yyyy-MM-dd)."
+        },
+        "fechaDocumento": {
+          "type": "string",
+          "description": "Publication timestamp label from the official GVA header."
+        },
+        "titulo": {
+          "type": "string",
+          "description": "Official resolution title."
+        },
+        "pdfUrl": {
+          "type": "string",
+          "description": "Official HTTPS link to the GVA PDF."
+        },
+        "pageCount": {
+          "type": "integer",
+          "description": "Number of useful pages containing target specialties."
+        },
+        "versionNumber": {
+          "type": "integer",
+          "description": "Version number for that adjudication date."
+        },
+        "activeVersion": {
+          "type": "boolean",
+          "description": "Whether this document is the active version for its date."
+        },
+        "source": {
+          "type": "string",
+          "description": "Origin of import (WEB_MANUAL, IMPORT_LOCAL, GITHUB_ARCHIVE, etc.)."
+        },
+        "totalRowsInPdf": {
+          "type": "integer",
+          "description": "Total rows detected in the PDF."
+        },
+        "matchingRowsExtracted": {
+          "type": "integer",
+          "description": "Filtered plazas count stored across chunks."
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Number of chunk documents containing filtered plazas."
+        },
+        "etag": {
+          "type": "string",
+          "description": "Optional HTTP ETag of the official PDF."
+        },
+        "lastModifiedHeader": {
+          "type": "string",
+          "description": "Optional HTTP Last-Modified header of the official PDF."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "sha256",
+        "fechaAdjudicacion",
+        "fechaDocumento",
+        "titulo",
+        "source",
+        "totalRowsInPdf",
+        "matchingRowsExtracted",
+        "chunkCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ConvocatoriaChunkDoc": {
+      "title": "ConvocatoriaChunkDoc",
+      "description": "Batched chunk of up to 150 extracted plazas as native Firestore maps to minimize Spark free-tier read/write counts.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase UID owning this chunk."
+        },
+        "convSha256": {
+          "type": "string",
+          "description": "SHA-256 linking back to the parent ConvocatoriaCloudDoc."
+        },
+        "chunkIndex": {
+          "type": "integer",
+          "description": "Zero-based index of this plaza chunk."
+        },
+        "plazas": {
+          "type": "array",
+          "description": "Native list of up to 150 structured plaza maps."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written with FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "convSha256",
+        "chunkIndex",
+        "plazas",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/convocatorias/{convocatoriaId}": {
+      "schema": {
+        "$ref": "#/entities/ConvocatoriaCloudDoc"
+      },
+      "description": "Per-user backed-up GVA convocatoria metadata documents."
+    },
+    "/users/{userId}/convocatorias/{convocatoriaId}/chunks/{chunkId}": {
+      "schema": {
+        "$ref": "#/entities/ConvocatoriaChunkDoc"
+      },
+      "description": "Per-user batched plaza chunks for each backed-up convocatoria."
+    }
+  }
+}

@@ -50,8 +50,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TriStateCheckbox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -63,6 +66,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -651,20 +655,78 @@ private fun FiltersSheetContent(
         }
 
         if (barrios.isNotEmpty()) {
+            val selectedBarrioKeys = f.barriosValencia.map { ValenciaGeoCatalog.canonicalBarrioKey(it) }.toSet()
+            val selectedBarrioCount = barrios.count {
+                ValenciaGeoCatalog.canonicalBarrioKey(it) in selectedBarrioKeys
+            }
+            val allBarriosSelected = selectedBarrioCount == barrios.size
+            val toggleAllState = when {
+                selectedBarrioCount == 0 -> ToggleableState.Off
+                allBarriosSelected -> ToggleableState.On
+                else -> ToggleableState.Indeterminate
+            }
+            val toggleAllBarrios = {
+                onUpdateFilter { cur ->
+                    cur.copy(barriosValencia = if (allBarriosSelected) emptySet() else barrios.toSet())
+                }
+            }
+
             HorizontalDivider()
-            Text("Barrios de València ciudad (${barrios.size})", style = MaterialTheme.typography.titleSmall)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Barrios de València ciudad (${barrios.size})", style = MaterialTheme.typography.titleSmall)
+                if (f.barriosValencia.isNotEmpty()) {
+                    TextButton(onClick = { onUpdateFilter { it.copy(barriosValencia = emptySet()) } }) {
+                        Text("Desmarcar todos")
+                    }
+                }
+            }
             Text(
                 "Solo casco urbano · separados de los pueblos",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            Surface(
+                onClick = toggleAllBarrios,
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TriStateCheckbox(state = toggleAllState, onClick = toggleAllBarrios)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (allBarriosSelected) "Desmarcar todos los barrios" else "Marcar todos los barrios (${barrios.size})",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 barrios.forEach { barrio ->
+                    val sel = ValenciaGeoCatalog.isBarrioSelected(barrio, f.barriosValencia)
+                    val key = ValenciaGeoCatalog.canonicalBarrioKey(barrio)
                     FilterChip(
-                        selected = barrio in f.barriosValencia,
+                        selected = sel,
                         onClick = {
                             onUpdateFilter { cur ->
-                                val next = if (barrio in cur.barriosValencia) cur.barriosValencia - barrio else cur.barriosValencia + barrio
+                                val next = if (sel) {
+                                    cur.barriosValencia.filterNot {
+                                        ValenciaGeoCatalog.canonicalBarrioKey(it) == key
+                                    }.toSet()
+                                } else {
+                                    cur.barriosValencia + barrio
+                                }
                                 cur.copy(barriosValencia = next)
                             }
                         },

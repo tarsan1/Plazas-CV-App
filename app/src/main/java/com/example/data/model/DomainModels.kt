@@ -169,8 +169,19 @@ data class AppPreferences(
     val lastPublishedDateIso: String = "",
     val useServerFeed: Boolean = true,
     val serverFeedEtag: String = "",
-    val globalSpecialtyScope: GlobalSpecialtyScope = GlobalSpecialtyScope.PRIMARIA
+    val globalSpecialtyScope: GlobalSpecialtyScope = GlobalSpecialtyScope.PRIMARIA,
+    val keepOnlyLatestLocalPdf: Boolean = false,
+    val autoFirestoreBackup: Boolean = true
 )
+
+data class StorageUsageSummary(
+    val localPdfCount: Int = 0,
+    val localPdfBytes: Long = 0L,
+    val mapCacheBytes: Long = 0L,
+    val tempCacheBytes: Long = 0L
+) {
+    val totalBytes: Long get() = localPdfBytes + mapCacheBytes + tempCacheBytes
+}
 
 object PlazaTypes {
     const val VACANTE = "VACANTE"

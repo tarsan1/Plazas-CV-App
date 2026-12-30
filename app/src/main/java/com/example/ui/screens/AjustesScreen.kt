@@ -122,11 +122,26 @@ fun AjustesScreen(
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 if (cloudUserEmail == null) {
+                    val signingSha1 = remember(context) { com.example.ui.auth.readAppSigningSha1(context) }
                     GoogleSignInButton(
                         label = "Iniciar sesión con Google",
                         onAuthSuccess = onCloudAuthSuccess,
                         onAuthError = onCloudAuthError
                     )
+                    if (!signingSha1.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        val isExpectedKey = signingSha1.equals("CF:02:D2:09:0D:38:7A:8D:A8:F1:42:D9:27:A5:6E:06:0D:35:E6:3A", ignoreCase = true)
+                        Text(
+                            text = if (isExpectedKey) {
+                                "Firma SHA-1 del APK: $signingSha1 (OK, coincide con Firebase)"
+                            } else {
+                                "Firma SHA-1 del APK: $signingSha1 (AVISO: no coincide con Firebase; compila la v1.4)"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = if (isExpectedKey) MaterialTheme.colorScheme.onSurfaceVariant else errorAccentColor()
+                        )
+                    }
                 } else {
                     Surface(
                         shape = MaterialTheme.shapes.small,
@@ -589,7 +604,7 @@ fun AjustesScreen(
                 }
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    "Gratis y sin servidor: sube el nuevo APK a GitHub Releases (ej. usuario/repositorio) o publica un version.json en HTTPS.",
+                    "Gratis y sin servidor: descarga desde GitHub Releases. Si una versión anterior da «conflicto con un paquete», desinstálala una sola vez para pasar a la firma unificada; las siguientes actualizarán encima sin borrar datos.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

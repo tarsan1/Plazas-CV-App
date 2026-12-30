@@ -190,6 +190,11 @@ fun UpdateDialog(
                                 )
                             }
                         }
+                        Text(
+                            text = "Si Android indica «conflicto con un paquete» al venir de una versión anterior firmada con otra clave, desinstálala una sola vez e instala esta APK (desde aquí todas actualizarán encima).",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 },
                 confirmButton = {

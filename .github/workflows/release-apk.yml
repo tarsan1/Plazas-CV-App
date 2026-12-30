@@ -54,16 +54,29 @@ jobs:
 
       - name: Asegurar configuración de Firebase (google-services.json)
         env:
+          GOOGLE_SERVICES_RAW: ${{ secrets.GOOGLE_SERVICES_JSON }}
           GOOGLE_SERVICES_B64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           if [ -f app/google-services.json ]; then
             echo "OK: usando app/google-services.json del repositorio."
-          elif [ -n "$GOOGLE_SERVICES_B64" ]; then
-            echo "Restaurando app/google-services.json desde el secret GOOGLE_SERVICES_JSON_BASE64."
-            mkdir -p app
-            printf '%s' "$GOOGLE_SERVICES_B64" | tr -d '\r\n ' | base64 -d > app/google-services.json
+          elif [ -n "$GOOGLE_SERVICES_RAW" ] || [ -n "$GOOGLE_SERVICES_B64" ]; then
+            python3 - <<'PY'
+          import base64, os, re
+          raw = (os.environ.get("GOOGLE_SERVICES_RAW") or "").strip()
+          b64 = (os.environ.get("GOOGLE_SERVICES_B64") or "").strip()
+          val = raw or b64
+          os.makedirs("app", exist_ok=True)
+          if val.startswith("{"):
+              content = val.encode("utf-8")
+              print("Restaurando app/google-services.json desde JSON directo.")
+          else:
+              content = base64.b64decode(re.sub(r"\s+", "", val))
+              print("Restaurando app/google-services.json desde Base64.")
+          with open("app/google-services.json", "wb") as f:
+              f.write(content)
+          PY
           else
-            echo "::warning::No se encontró app/google-services.json ni el secret GOOGLE_SERVICES_JSON_BASE64. Se compilará la APK igualmente (el asistente de IA necesitará ese archivo o secret para activarse)."
+            echo "::warning::No se encontró app/google-services.json ni el secret GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64. Se compilará la APK igualmente (el asistente de IA necesitará ese archivo o secret para activarse)."
           fi
 
       - name: Configurar Java 21 (Temurin)

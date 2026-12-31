@@ -117,27 +117,31 @@ jobs:
           }
 
           if [ -n "$KEYSTORE_SECRET" ]; then
-            printf '%s' "$KEYSTORE_SECRET" | tr -d '\r\n ' | base64 -d > debug.keystore
-            echo "Usando secret DEBUG_KEYSTORE_BASE64."
+            printf '%s' "$KEYSTORE_SECRET" | tr -d '\r\n\t ' | base64 -d > debug.keystore
+            echo "OK: usando secret permanente DEBUG_KEYSTORE_BASE64 de GitHub Secrets."
           elif [ -f debug.keystore.base64 ]; then
-            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
-            echo "Usando debug.keystore.base64 del repositorio."
+            tr -d '\r\n\t ' < debug.keystore.base64 | base64 -d > debug.keystore
+            echo "OK: usando debug.keystore.base64 del repositorio."
           else
-            echo "::warning::No se encontró DEBUG_KEYSTORE_BASE64 ni debug.keystore.base64; generando clave de firma temporal."
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=ES"
+            echo "::error::Falta el secret DEBUG_KEYSTORE_BASE64 en GitHub Secrets (y debug.keystore.base64 no está en el repo). SE DETIENE la compilación para NO generar una huella SHA-1 distinta. Ve a Settings → Secrets and variables → Actions → New repository secret, crea DEBUG_KEYSTORE_BASE64 con el contenido de debug.keystore.base64 y relanza el workflow."
+            exit 1
           fi
 
           ACTIVE_SHA=$(get_sha1 debug.keystore)
+          if [ -z "$ACTIVE_SHA" ]; then
+            echo "::error::El keystore restaurado no es válido o no contiene el alias androiddebugkey con contraseña android. Revisa el valor pegado en DEBUG_KEYSTORE_BASE64."
+            exit 1
+          fi
+
           echo "signing_sha1=${ACTIVE_SHA}" >> "$GITHUB_OUTPUT"
-          echo "Firma activa APK SHA-1: ${ACTIVE_SHA}"
+          echo "Firma fija activa SHA-1: ${ACTIVE_SHA}"
+
+          ACTIVE_SHA_HEX=$(printf '%s' "$ACTIVE_SHA" | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          if [ -f app/google-services.json ] && ! grep -qi "$ACTIVE_SHA_HEX" app/google-services.json; then
+            echo "::warning::La huella SHA-1 ($ACTIVE_SHA) no aparece en app/google-services.json; asegúrate de registrarla en Firebase Console."
+          else
+            echo "OK: la huella SHA-1 ($ACTIVE_SHA) coincide con app/google-services.json."
+          fi
 
       - name: Dar permisos de ejecución a Gradle Wrapper
         run: chmod +x gradlew
@@ -279,6 +283,18 @@ jobs:
           cp "$SRC" "$DST"
           SHA=$(sha256sum "$DST" | awk '{print $1}')
           export SHA
+
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)
+          APK_SIGNING_SHA1="${{ steps.keystore.outputs.signing_sha1 }}"
+          if [ -n "$APKSIGNER" ]; then
+            EXTRACTED=$("$APKSIGNER" verify --print-certs "$DST" 2>/dev/null | grep -m1 -i "SHA-1 digest" | awk '{print toupper($NF)}' | sed 's/../&:/g; s/:$//' || true)
+            if [ -n "$EXTRACTED" ]; then
+              APK_SIGNING_SHA1="$EXTRACTED"
+              echo "SHA-1 verificado dentro del APK: ${APK_SIGNING_SHA1}"
+            fi
+          fi
+          export APK_SIGNING_SHA1
+
           python3 - <<'PY'
           import json
           import os
@@ -293,6 +309,7 @@ jobs:
               "notes": notes,
               "apkUrl": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
               "sha256": os.environ["SHA"],
+              "signingSha1": os.environ["APK_SIGNING_SHA1"],
               "releasePageUrl": f"https://github.com/{repo}/releases/tag/{tag}",
           }
           with open("dist/version.json", "w", encoding="utf-8") as f:
@@ -301,6 +318,7 @@ jobs:
           echo "path=${DST}" >> "$GITHUB_OUTPUT"
           echo "manifest_path=dist/version.json" >> "$GITHUB_OUTPUT"
           echo "sha256=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "signing_sha1=${APK_SIGNING_SHA1}" >> "$GITHUB_OUTPUT"
           ls -lh dist/
 
       - name: Guardar APK como artefacto descargable
@@ -325,4 +343,5 @@ jobs:
             ${{ inputs.release_notes || 'Actualización de Plazas Docentes CV publicada automáticamente.' }}
 
             versionCode: ${{ steps.meta.outputs.version_code }}
+            Firma SHA-1: `${{ steps.apk.outputs.signing_sha1 }}`
             SHA-256: `${{ steps.apk.outputs.sha256 }}`

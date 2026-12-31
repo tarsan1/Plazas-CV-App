@@ -255,7 +255,7 @@ fun onGoogleSignInClicked(
             }
         } catch (e: GetCredentialCancellationException) {
             Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
-            val sha1 = readAppSigningSha1(context) ?: "4A:02:95:94:0B:34:E9:55:A1:2C:29:CF:B3:52:49:4D:10:DD:A9:C1"
+            val sha1 = readAppSigningSha1(context) ?: "CF:02:D2:09:0D:38:7A:8D:A8:F1:42:D9:27:A5:6E:06:0D:35:E6:3A"
             onAuthCancelled(
                 "Google Play Services canceló la conexión porque falta registrar esta huella en Firebase:\n" +
                 "1. Entra en Firebase Console (gen-lang-client-0066308437) → Configuración del proyecto.\n" +

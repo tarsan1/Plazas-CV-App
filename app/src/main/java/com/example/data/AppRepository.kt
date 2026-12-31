@@ -774,19 +774,34 @@ class AppRepository(
             prefs.update { it.copy(lastPublishedDateIso = todayIso) }
         }
 
-        // Notify if matching specialties exist
+        // Notify if matching specialties exist (separate toggle for resolución de profesores)
         val settings = prefs.getCurrent()
         val countsByGroup = strictPlazas.groupingBy { it.especialidadGrupo }.eachCount()
-        if (notifyUser && settings.notifyOnNewDocument && (!isUpdateVersion || settings.notifyOnUpdatedVersion)) {
-            notificationHelper.notifyNewPlazasIfNotSent(
-                convocatoriaId = convId,
-                pdfSha256 = sha256,
-                fechaAdjudicacion = fechaAdjudicacion,
-                specialtyCounts = countsByGroup,
-                notifiedSpecialties = settings.notifiedSpecialties,
-                isUpdateVersion = isUpdateVersion,
-                silent = settings.silentMode
-            )
+        val isResolucionDoc = tipoDocumento == "ADJUDICACION_MAESTROS" || tipoDocumento == "ANEXO_ADJUDICACION"
+        if (notifyUser) {
+            if (isResolucionDoc) {
+                if (settings.notifyOnResolucion) {
+                    notificationHelper.notifyNewResolucionIfNotSent(
+                        convocatoriaId = convId,
+                        pdfSha256 = sha256,
+                        fechaAdjudicacion = fechaAdjudicacion,
+                        totalAdjudicadas = strictPlazas.size,
+                        specialtyCounts = countsByGroup,
+                        notifiedSpecialties = settings.notifiedSpecialties,
+                        silent = settings.silentMode
+                    )
+                }
+            } else if (settings.notifyOnNewDocument && (!isUpdateVersion || settings.notifyOnUpdatedVersion)) {
+                notificationHelper.notifyNewPlazasIfNotSent(
+                    convocatoriaId = convId,
+                    pdfSha256 = sha256,
+                    fechaAdjudicacion = fechaAdjudicacion,
+                    specialtyCounts = countsByGroup,
+                    notifiedSpecialties = settings.notifiedSpecialties,
+                    isUpdateVersion = isUpdateVersion,
+                    silent = settings.silentMode
+                )
+            }
         }
 
         val logKind = if (isUpdateVersion) "ACTUALIZACION_PDF" else "NUEVA_PUBLICACION"

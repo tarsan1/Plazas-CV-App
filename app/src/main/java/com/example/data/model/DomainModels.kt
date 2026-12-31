@@ -156,6 +156,7 @@ data class AppPreferences(
     val notifiedSpecialties: Set<String> = SpecialtyGroup.entries.map { it.name }.toSet(),
     val silentMode: Boolean = false,
     val notifyOnNewDocument: Boolean = true,
+    val notifyOnResolucion: Boolean = true,
     val notifyOnErrors: Boolean = false,
     val notifyOnUpdatedVersion: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -171,6 +172,7 @@ data class AppPreferences(
     val useServerFeed: Boolean = true,
     val serverFeedEtag: String = "",
     val globalSpecialtyScope: GlobalSpecialtyScope = GlobalSpecialtyScope.PRIMARIA,
+    val showAllHistory: Boolean = false,
     val keepOnlyLatestLocalPdf: Boolean = false,
     val autoFirestoreBackup: Boolean = true
 )

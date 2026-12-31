@@ -883,8 +883,9 @@ fun MapaScreen(
                                 modifier = Modifier.weight(1f)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
+                            val mapScopeMode = if (state.preferences.showAllHistory) "Todo hist." else "Último"
                             Text(
-                                text = state.preferences.globalSpecialtyScope.shortLabel,
+                                text = "${state.preferences.globalSpecialtyScope.shortLabel} · $mapScopeMode",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.primary

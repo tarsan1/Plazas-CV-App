@@ -218,10 +218,18 @@ fun PlazasScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val scopeModeLabel = if (state.preferences.showAllHistory) {
+                    "Todo histórico"
+                } else {
+                    state.latestOfferedConv?.let { "Listado ${MadridTime.formatDisplayDate(it.fechaAdjudicacion)}" } ?: "Último listado"
+                }
                 Text(
-                    text = "${state.filteredPlazas.size} de ${state.scopedPlazas.size} plazas · ${state.preferences.globalSpecialtyScope.shortLabel} · ${state.filter.sortOrder.label}",
+                    text = "${state.filteredPlazas.size} de ${state.scopedPlazas.size} plazas · $scopeModeLabel · ${state.preferences.globalSpecialtyScope.shortLabel}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 if (state.filter.activeFilterCount > 0) {
                     TextButton(onClick = onResetFilters) { Text("Limpiar filtros") }

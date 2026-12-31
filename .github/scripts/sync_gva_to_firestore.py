@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 Proceso servidor con permisos de administrador (Firebase Admin SDK) para:
-1. Comprobar la web oficial de la GVA (ceice.gva.es) cada lunes y miércoles (o URL manual).
-2. Descargar el PDF oficial de adjudicaciones provisionales.
+1. Comprobar la web oficial de la GVA (ceice.gva.es) de lunes a jueves (08:00-22:00 Europe/Madrid,
+   incluyendo resolución de profesores martes y jueves, o URL manual).
+2. Descargar el PDF oficial de adjudicaciones provisionales y/o resolución de Maestros.
 3. Filtrar EXCLUSIVAMENTE las 4 especialidades de Maestros:
    - 120 (Educación Infantil)
    - 121 (Inglés - Maestros)
@@ -1206,6 +1207,17 @@ def main() -> int:
     target_col_name = os.environ.get("FIRESTORE_TARGET_COLLECTION", "").strip() or DEFAULT_PUBLIC_COLLECTION
     manual_pdf_url = os.environ.get("GVA_PDF_URL", "").strip()
     force_download = os.environ.get("FORCE_DOWNLOAD", "").strip().lower() == "true"
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip().lower()
+
+    if event_name == "schedule" and not manual_pdf_url and not force_download:
+        now_mad = datetime.datetime.now(ZoneInfo("Europe/Madrid"))
+        in_hours = (8 <= now_mad.hour < 22) or (now_mad.hour == 22 and now_mad.minute <= 10)
+        if not in_hours:
+            print(f"Fuera de ventana Europe/Madrid 08:00-22:00 ({now_mad.strftime('%Y-%m-%d %H:%M %Z')}). Se omite ejecución programada.")
+            set_output("wrote_firestore", "false")
+            set_output("wrote_oferta", "false")
+            set_output("wrote_resolucion", "false")
+            return 0
 
     sa_info = load_service_account_dict(sa_raw)
     db = init_firestore_client(sa_info, database_id)
@@ -1237,6 +1249,8 @@ def main() -> int:
 
     if not targets:
         set_output("wrote_firestore", "false")
+        set_output("wrote_oferta", "false")
+        set_output("wrote_resolucion", "false")
         return 0
 
     any_wrote = False
@@ -1244,6 +1258,16 @@ def main() -> int:
     total_plazas = 0
     last_url = ""
     written_files: list[str] = []
+
+    wrote_oferta = False
+    oferta_url = ""
+    oferta_file_name = ""
+    oferta_count = 0
+
+    wrote_resolucion = False
+    resolucion_url = ""
+    resolucion_file_name = ""
+    resolucion_count = 0
 
     for collection_ref, owner_uid, dest_label in destinations:
         for pdf_url, file_name, is_resolucion in targets:
@@ -1264,12 +1288,30 @@ def main() -> int:
                 total_plazas += plaza_count
                 last_url = pdf_url
                 written_files.append(fname)
+                if is_resolucion:
+                    wrote_resolucion = True
+                    resolucion_url = pdf_url
+                    resolucion_file_name = fname
+                    resolucion_count += plaza_count
+                else:
+                    wrote_oferta = True
+                    oferta_url = pdf_url
+                    oferta_file_name = fname
+                    oferta_count += plaza_count
 
     set_output("wrote_firestore", "true" if any_wrote else "false")
     set_output("pdf_url", last_url or targets[0][0])
     set_output("file_name", ", ".join(written_files) if written_files else targets[0][1])
     set_output("plaza_count", str(total_plazas))
     set_output("chunk_count", str(total_chunks))
+    set_output("wrote_oferta", "true" if wrote_oferta else "false")
+    set_output("oferta_url", oferta_url)
+    set_output("oferta_file_name", oferta_file_name)
+    set_output("oferta_count", str(oferta_count))
+    set_output("wrote_resolucion", "true" if wrote_resolucion else "false")
+    set_output("resolucion_url", resolucion_url)
+    set_output("resolucion_file_name", resolucion_file_name)
+    set_output("resolucion_count", str(resolucion_count))
     set_output("dest_path", ", ".join(d[2] for d in destinations))
     return 0
 

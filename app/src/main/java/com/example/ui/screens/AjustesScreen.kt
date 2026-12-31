@@ -365,16 +365,23 @@ fun AjustesScreen(
                     onCheckedChange = { v -> onUpdatePrefs { it.copy(notifyOnNewDocument = v) } },
                     switchModifier = Modifier.testTag("toggle_notify_new_document")
                 )
+                ToggleRow(
+                    title = "Avisar de resolución de profesores",
+                    subtitle = "Notifica cuando se publique un nuevo documento de resolución de Maestros (martes y jueves).",
+                    checked = p.notifyOnResolucion,
+                    onCheckedChange = { v -> onUpdatePrefs { it.copy(notifyOnResolucion = v) } },
+                    switchModifier = Modifier.testTag("toggle_notify_resolucion")
+                )
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                 Text(
                     "Avisar para estas especialidades",
                     style = MaterialTheme.typography.titleSmall,
-                    color = if (p.notifyOnNewDocument) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (p.notifyOnNewDocument || p.notifyOnResolucion) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SpecialtyGroup.entries.forEach { g ->
                         FilterChip(
-                            enabled = p.notifyOnNewDocument,
+                            enabled = p.notifyOnNewDocument || p.notifyOnResolucion,
                             selected = g.name in p.notifiedSpecialties,
                             onClick = {
                                 onUpdatePrefs { cur ->
@@ -397,7 +404,7 @@ fun AjustesScreen(
                     title = "Avisos silenciosos",
                     subtitle = "Sin sonido ni vibración.",
                     checked = p.silentMode,
-                    enabled = p.notifyOnNewDocument,
+                    enabled = p.notifyOnNewDocument || p.notifyOnResolucion,
                     onCheckedChange = { v -> onUpdatePrefs { it.copy(silentMode = v) } }
                 )
                 Spacer(modifier = Modifier.height(8.dp))

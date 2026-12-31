@@ -72,13 +72,18 @@ data class MainUiState(
     val activeTab: AppTab = AppTab.INICIO,
     val preferences: AppPreferences = AppPreferences(),
     val convocatorias: List<ConvocatoriaEntity> = emptyList(),
+    val latestOfferedConv: ConvocatoriaEntity? = null,
+    val latestResolucionForSameDate: ConvocatoriaEntity? = null,
     val allPlazas: List<PlazaConCentro> = emptyList(),
+    val fullHistoryPlazas: List<PlazaConCentro> = emptyList(),
+    val fullHistoryTotalCount: Int = 0,
     val adjudicatedPlazas: List<PlazaConCentro> = emptyList(),
     val scopedPlazas: List<PlazaConCentro> = emptyList(),
     val filteredPlazas: List<PlazaConCentro> = emptyList(),
     val persistenceMetricsByKey: Map<String, PlazaPersistenceMetric> = emptyMap(),
     val centros: List<CentroEntity> = emptyList(),
     val colegios: List<ColegioSummary> = emptyList(),
+    val historicalColegios: List<ColegioSummary> = emptyList(),
     val historicoInitialTab: Int = 0,
     val barriosPolygons: List<BarrioPolygon> = emptyList(),
     val especialidades: List<EspecialidadEquivalenciaEntity> = emptyList(),
@@ -87,6 +92,7 @@ data class MainUiState(
     val notificationLogs: List<NotificationLogEntity> = emptyList(),
     val filter: PlazaFilter = PlazaFilter(),
     val summary: HistoricalSummary = HistoricalSummary(),
+    val historicalSummary: HistoricalSummary = HistoricalSummary(),
     val windowStatus: WindowCheckResult = WindowCheckResult(false, "Comprobando horario…"),
     val nextWindowLabel: String = "Calculando…",
     val updatedThroughYear: Int = 2027,
@@ -147,6 +153,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var autoGeoSyncAttempted = false
     private var autoUpdateCheckAttempted = false
     private var lastAutoUpdateCheckMs = 0L
+    private var initialCloudSnapshotSeen = false
+    private val knownResolucionShas = mutableSetOf<String>()
     private var uploadParsedToFirestore: (suspend (MemoryPdfParseResult.Parsed) -> Result<CloudUploadResult>)? = null
 
     private val overlays = MutableStateFlow(LocalOverlays())
@@ -223,12 +231,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val offeredPlazasAll = mergedPlazas.filter { it.plaza.situacionPlaza != "ADJUDICADA" }
         val adjudicatedPlazasAll = mergedPlazas.filter { it.plaza.situacionPlaza == "ADJUDICADA" }
 
-        val latestDate = liveConvs.firstOrNull {
-            it.isActiveVersion && it.tipoDocumento != "ADJUDICACION_MAESTROS" && it.tipoDocumento != "ANEXO_ADJUDICACION"
-        }?.fechaAdjudicacion ?: liveConvs.firstOrNull { it.isActiveVersion }?.fechaAdjudicacion
+        // Latest offered list (adjudicación continua) + optional matching resolución of the exact same date
+        val latestOfferedConv = liveConvs
+            .filter {
+                it.isActiveVersion &&
+                    it.tipoDocumento != "ADJUDICACION_MAESTROS" &&
+                    it.tipoDocumento != "ANEXO_ADJUDICACION"
+            }
+            .maxWithOrNull(
+                compareBy<ConvocatoriaEntity> { it.fechaAdjudicacion }
+                    .thenBy { it.versionNumber }
+                    .thenBy { it.processedAtMillis }
+            )
+
+        val latestResolucionForSameDate = latestOfferedConv?.let { offered ->
+            liveConvs
+                .filter {
+                    it.isActiveVersion &&
+                        (it.tipoDocumento == "ADJUDICACION_MAESTROS" || it.tipoDocumento == "ANEXO_ADJUDICACION") &&
+                        it.fechaAdjudicacion == offered.fechaAdjudicacion
+                }
+                .maxWithOrNull(
+                    compareBy<ConvocatoriaEntity> { it.versionNumber }
+                        .thenBy { it.processedAtMillis }
+                )
+        }
+
+        val latestDate = latestOfferedConv?.fechaAdjudicacion
+            ?: liveConvs.filter { it.isActiveVersion }.maxOfOrNull { it.fechaAdjudicacion }
+
+        // Inicio, Plazas & Mapa show ONLY the latest offered list by default unless "Ver Todo Histórico" is checked
+        val activeOfferedPlazas = if (!prefs.showAllHistory && latestOfferedConv != null) {
+            offeredPlazasAll.filter { it.plaza.convocatoriaId == latestOfferedConv.id }
+                .ifEmpty {
+                    offeredPlazasAll.filter { it.plaza.fechaAdjudicacion == latestOfferedConv.fechaAdjudicacion }
+                }
+        } else {
+            offeredPlazasAll
+        }
 
         val scopeGroup = prefs.globalSpecialtyScope.groupName
         val scopedPlazas = if (scopeGroup == null) {
+            activeOfferedPlazas
+        } else {
+            activeOfferedPlazas.filter { it.plaza.especialidadGrupo == scopeGroup }
+        }
+        val fullHistoryScopedPlazas = if (scopeGroup == null) {
             offeredPlazasAll
         } else {
             offeredPlazasAll.filter { it.plaza.especialidadGrupo == scopeGroup }
@@ -245,19 +293,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val filtered = PlazaFilterEngine.filterAndSort(scopedPlazas, ov.filter, latestDate)
         val summary = StatsCalculator.calculate(filtered)
+        val historicalFiltered = PlazaFilterEngine.filterAndSort(fullHistoryScopedPlazas, ov.filter, latestDate)
+        val historicalSummary = StatsCalculator.calculate(historicalFiltered)
         val colegios = buildColegioSummaries(scopedPlazas, mergedCentros)
+        val historicalColegios = buildColegioSummaries(fullHistoryScopedPlazas, mergedCentros)
 
         MainUiState(
             activeTab = ov.activeTab,
             preferences = prefs,
             convocatorias = liveConvs,
-            allPlazas = offeredPlazasAll,
+            latestOfferedConv = latestOfferedConv,
+            latestResolucionForSameDate = latestResolucionForSameDate,
+            allPlazas = activeOfferedPlazas,
+            fullHistoryPlazas = offeredPlazasAll,
+            fullHistoryTotalCount = offeredPlazasAll.size,
             adjudicatedPlazas = adjudicatedPlazasAll,
             scopedPlazas = scopedPlazas,
             filteredPlazas = filtered,
             persistenceMetricsByKey = persistenceMetricsByKey,
             centros = mergedCentros,
             colegios = colegios,
+            historicalColegios = historicalColegios,
             historicoInitialTab = ov.historicoInitialTab,
             barriosPolygons = ov.barriosPolygons,
             especialidades = b.first,
@@ -266,6 +322,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             notificationLogs = b.fourth,
             filter = ov.filter,
             summary = summary,
+            historicalSummary = historicalSummary,
             windowStatus = ov.windowStatus,
             nextWindowLabel = ov.nextWindowLabel,
             updatedThroughYear = ov.updatedThroughYear,
@@ -309,6 +366,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         history: CloudHistoryData?,
         userEmail: String?
     ) {
+        if (history != null) {
+            val resConvs = history.convocatorias.filter {
+                it.isActiveVersion &&
+                    (it.tipoDocumento == "ADJUDICACION_MAESTROS" || it.tipoDocumento == "ANEXO_ADJUDICACION") &&
+                    it.pdfSha256.isNotBlank()
+            }
+            if (!initialCloudSnapshotSeen) {
+                initialCloudSnapshotSeen = true
+                knownResolucionShas.addAll(resConvs.map { it.pdfSha256 })
+            } else {
+                val newlyArrived = resConvs.filter { it.pdfSha256 !in knownResolucionShas }
+                if (newlyArrived.isNotEmpty()) {
+                    knownResolucionShas.addAll(newlyArrived.map { it.pdfSha256 })
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val settings = container.prefs.getCurrent()
+                        if (!settings.notifyOnResolucion) return@launch
+                        newlyArrived.forEach { conv ->
+                            val adjRows = history.plazas.filter { it.plaza.convocatoriaId == conv.id }
+                            val countsByGroup = adjRows.groupingBy { it.plaza.especialidadGrupo }.eachCount()
+                            container.notificationHelper.notifyNewResolucionIfNotSent(
+                                convocatoriaId = conv.id,
+                                pdfSha256 = conv.pdfSha256,
+                                fechaAdjudicacion = conv.fechaAdjudicacion,
+                                totalAdjudicadas = adjRows.size.coerceAtLeast(conv.matchingRowsExtracted),
+                                specialtyCounts = countsByGroup,
+                                notifiedSpecialties = settings.notifiedSpecialties,
+                                silent = settings.silentMode
+                            )
+                        }
+                    }
+                }
+            }
+        }
         overlays.update {
             it.copy(
                 cloudLiveStatus = status,
@@ -485,6 +575,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setShowAllHistory(show: Boolean) {
+        viewModelScope.launch {
+            container.prefs.update { it.copy(showAllHistory = show) }
+        }
+    }
+
     fun openPdfArchive() {
         overlays.update { it.copy(activeTab = AppTab.HISTORICO, historicoInitialTab = 2) }
     }
@@ -542,7 +638,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val contextSnapshot = withContext(Dispatchers.Default) {
                 val activeScope = snap.preferences.globalSpecialtyScope
-                val basePlazas = if (activeScope == GlobalSpecialtyScope.TODAS) snap.allPlazas else snap.scopedPlazas
+                val baseHistoryPlazas = snap.fullHistoryPlazas.ifEmpty { snap.allPlazas }
+                val basePlazas = if (activeScope == GlobalSpecialtyScope.TODAS) {
+                    baseHistoryPlazas
+                } else {
+                    baseHistoryPlazas.filter { it.plaza.especialidadGrupo == activeScope.groupName }
+                }
                 val baseMixed = basePlazas + if (activeScope == GlobalSpecialtyScope.TODAS) {
                     snap.adjudicatedPlazas
                 } else {
@@ -553,7 +654,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         question = question,
                         convocatorias = snap.convocatorias,
                         allPlazas = basePlazas,
-                        colegios = snap.colegios,
+                        colegios = snap.historicalColegios.ifEmpty { snap.colegios },
                         centros = snap.centros,
                         allMixedForPersistence = baseMixed
                     )
@@ -598,15 +699,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val contextSnapshot = withContext(Dispatchers.Default) {
                 val activeScope = snap.preferences.globalSpecialtyScope
+                val baseHistoryPlazas = snap.fullHistoryPlazas.ifEmpty { snap.allPlazas }
                 "FILTRO_GLOBAL_APP_ACTIVO: ${activeScope.fullLabel} (nota: usa todo el histórico disponible si el usuario pide otra especialidad o compara varias).\n" +
                     PlazaDataContextBuilder.buildContextSnapshot(
                         question = request,
                         convocatorias = snap.convocatorias,
-                        allPlazas = snap.allPlazas,
-                        colegios = snap.colegios,
+                        allPlazas = baseHistoryPlazas,
+                        colegios = snap.historicalColegios.ifEmpty { snap.colegios },
                         centros = snap.centros,
                         forDocument = true,
-                        allMixedForPersistence = snap.allPlazas + snap.adjudicatedPlazas
+                        allMixedForPersistence = baseHistoryPlazas + snap.adjudicatedPlazas
                     )
             }
             val result = aiAssistant.generateDocument(request, contextSnapshot)
@@ -876,6 +978,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             if (resResult is MemoryPdfParseResult.Parsed) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    val settings = container.prefs.getCurrent()
+                    if (settings.notifyOnResolucion) {
+                        val countsByGroup = resResult.plazas.groupingBy { it.especialidadGrupo }.eachCount()
+                        container.notificationHelper.notifyNewResolucionIfNotSent(
+                            convocatoriaId = System.currentTimeMillis(),
+                            pdfSha256 = resResult.sha256,
+                            fechaAdjudicacion = resResult.fechaAdjudicacion,
+                            totalAdjudicadas = resResult.plazas.size,
+                            specialtyCounts = countsByGroup,
+                            notifiedSpecialties = settings.notifiedSpecialties,
+                            silent = settings.silentMode
+                        )
+                    }
+                }
                 if (uploader != null) {
                     val uploadRes = uploader.invoke(resResult)
                     messages.add(

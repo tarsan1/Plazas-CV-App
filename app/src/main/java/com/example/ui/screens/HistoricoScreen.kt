@@ -86,13 +86,15 @@ fun HistoricoScreen(
     onSyncGeo: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    val s = state.summary
+    val s = state.historicalSummary
+    val allHistoricalColegios = state.historicalColegios
+    val allHistoricalOffered = state.fullHistoryPlazas
     val tabIndex = state.historicoInitialTab.coerceIn(0, 2)
     var pdfQuery by remember { mutableStateOf("") }
     var centroQuery by remember { mutableStateOf("") }
     var centroFilter by remember { mutableStateOf(0) } // 0 = Todos, 1 = Con plazas, 2 = Sin plazas
 
-    if (state.allPlazas.isEmpty() && state.convocatorias.isEmpty() && state.colegios.isEmpty() && !state.isSyncingGeo) {
+    if (allHistoricalOffered.isEmpty() && state.convocatorias.isEmpty() && allHistoricalColegios.isEmpty() && !state.isSyncingGeo) {
         EmptyStateBox(
             icon = Icons.Outlined.Analytics,
             title = "Sin histórico todavía",
@@ -102,8 +104,8 @@ fun HistoricoScreen(
         return
     }
 
-    val plazasByConv = remember(state.allPlazas, state.adjudicatedPlazas) {
-        (state.allPlazas + state.adjudicatedPlazas).groupBy { it.plaza.convocatoriaId }
+    val plazasByConv = remember(allHistoricalOffered, state.adjudicatedPlazas) {
+        (allHistoricalOffered + state.adjudicatedPlazas).groupBy { it.plaza.convocatoriaId }
     }
 
     val filteredConvs = remember(state.convocatorias, pdfQuery) {
@@ -123,9 +125,9 @@ fun HistoricoScreen(
         }
     }
 
-    val filteredCentros = remember(state.colegios, centroQuery, centroFilter) {
+    val filteredCentros = remember(allHistoricalColegios, centroQuery, centroFilter) {
         val q = centroQuery.trim().lowercase(Locale.ROOT)
-        state.colegios.filter { c ->
+        allHistoricalColegios.filter { c ->
             val matchesFilter = when (centroFilter) {
                 1 -> c.totalOfertadas > 0
                 2 -> c.totalOfertadas == 0
@@ -339,7 +341,7 @@ fun HistoricoScreen(
                     ) {
                         Icon(Icons.Outlined.School, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Ver todos los centros públicos (${state.colegios.size})")
+                        Text("Ver todos los centros públicos (${allHistoricalColegios.size})")
                     }
                 }
 
@@ -357,8 +359,8 @@ fun HistoricoScreen(
                 }
             }
         } else if (tabIndex == 1) {
-            val withPlazasCount = remember(state.colegios) { state.colegios.count { it.totalOfertadas > 0 } }
-            val withoutPlazasCount = (state.colegios.size - withPlazasCount).coerceAtLeast(0)
+            val withPlazasCount = remember(allHistoricalColegios) { allHistoricalColegios.count { it.totalOfertadas > 0 } }
+            val withoutPlazasCount = (allHistoricalColegios.size - withPlazasCount).coerceAtLeast(0)
 
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
@@ -383,7 +385,7 @@ fun HistoricoScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = "Centros públicos (${state.colegios.size})",
+                                    text = "Centros públicos (${allHistoricalColegios.size})",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -449,7 +451,7 @@ fun HistoricoScreen(
                             selected = centroFilter == 0,
                             onClick = { centroFilter = 0 },
                             colors = chipColors,
-                            label = { Text("Todos (${state.colegios.size})") },
+                            label = { Text("Todos (${allHistoricalColegios.size})") },
                             modifier = Modifier.height(48.dp)
                         )
                         FilterChip(

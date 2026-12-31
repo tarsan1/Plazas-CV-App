@@ -167,6 +167,81 @@ class NotificationHelper(
         }
     }
 
+    suspend fun notifyNewResolucionIfNotSent(
+        convocatoriaId: Long,
+        pdfSha256: String,
+        fechaAdjudicacion: String,
+        totalAdjudicadas: Int,
+        specialtyCounts: Map<String, Int>,
+        notifiedSpecialties: Set<String>,
+        silent: Boolean = false
+    ): Boolean {
+        val cleanSha = pdfSha256.trim()
+        if (cleanSha.isEmpty()) return false
+
+        val filteredCounts = specialtyCounts.filter { (group, count) ->
+            count > 0 && (notifiedSpecialties.isEmpty() || group in notifiedSpecialties)
+        }
+        val effectiveCount = if (filteredCounts.isNotEmpty()) filteredCounts.values.sum() else totalAdjudicadas
+        val dedupKey = "${cleanSha}_RES_${notifiedSpecialties.sorted().joinToString(",")}"
+        if (notificationLogDao.getByDedupKey(dedupKey) != null) {
+            return false
+        }
+
+        val displayDate = MadridTime.formatDisplayDate(fechaAdjudicacion)
+        val title = "Nueva resolución de profesores ($displayDate)"
+        val breakdown = if (filteredCounts.isNotEmpty()) {
+            filteredCounts.entries
+                .sortedByDescending { it.value }
+                .joinToString(", ") { (g, c) -> "${SpecialtyGroup.fromNameOrDefault(g).shortLabel}: $c" } +
+                ". "
+        } else {
+            ""
+        }
+        val body = "${breakdown}Se ha publicado el documento de resolución de Maestros ($effectiveCount adj. anonimizadas). Toca para abrirlo."
+
+        notificationLogDao.insert(
+            NotificationLogEntity(
+                dedupKey = dedupKey,
+                convocatoriaId = convocatoriaId,
+                sentAtMillis = System.currentTimeMillis(),
+                title = title,
+                body = body,
+                plazasCount = effectiveCount
+            )
+        )
+
+        if (!hasNotificationPermission()) return false
+
+        val openIntent = PendingIntent.getActivity(
+            context,
+            (convocatoriaId.toInt() + 2000),
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra("open_tab", "INICIO")
+                putExtra("convocatoria_id", convocatoriaId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_PLAZAS)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setSilent(silent)
+            .setContentIntent(openIntent)
+
+        return try {
+            NotificationManagerCompat.from(context).notify(convocatoriaId.toInt() + 2000, builder.build())
+            true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
     fun sendTestNotification(silent: Boolean = false): Boolean {
         if (!hasNotificationPermission()) return false
         val openIntent = PendingIntent.getActivity(

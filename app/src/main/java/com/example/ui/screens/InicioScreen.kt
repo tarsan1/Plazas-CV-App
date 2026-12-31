@@ -52,10 +52,12 @@ import androidx.compose.material.icons.outlined.WorkOutline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -107,6 +109,7 @@ fun InicioScreen(
     onOpenTab: (AppTab) -> Unit,
     onOpenPdfArchive: () -> Unit = {},
     onSelectGlobalScope: (GlobalSpecialtyScope) -> Unit = {},
+    onToggleShowAllHistory: (Boolean) -> Unit = {},
     onOpenLocalPdf: (String) -> Unit,
     onOpenConvocatoriaPdf: (ConvocatoriaEntity) -> Unit = { onOpenLocalPdf(it.pdfLocalPath) },
     onAskAi: (String) -> Unit = {},
@@ -120,7 +123,9 @@ fun InicioScreen(
     modifier: Modifier = Modifier
 ) {
     val activeScope = state.preferences.globalSpecialtyScope
-    val latestConv = state.convocatorias.firstOrNull { it.isActiveVersion }
+    val showAllHistory = state.preferences.showAllHistory
+    val latestOfferedConv = state.latestOfferedConv
+    val matchingResolucionConv = state.latestResolucionForSameDate
     val countsAllByGroup = remember(state.allPlazas) {
         state.allPlazas.groupingBy { it.plaza.especialidadGrupo }.eachCount()
     }
@@ -132,13 +137,17 @@ fun InicioScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Global Specialty Selector (first element on Inicio)
+        // 1. Global Specialty Selector + "Ver Todo Histórico" toggle (first element on Inicio)
         item {
             GlobalSpecialtyScopeCard(
                 selectedScope = activeScope,
                 totalAll = state.allPlazas.size,
                 countsByGroup = countsAllByGroup,
-                onSelect = onSelectGlobalScope
+                showAllHistory = showAllHistory,
+                latestDateIso = latestOfferedConv?.fechaAdjudicacion,
+                fullHistoryTotalCount = state.fullHistoryTotalCount,
+                onSelect = onSelectGlobalScope,
+                onToggleShowAllHistory = onToggleShowAllHistory
             )
         }
 
@@ -189,7 +198,12 @@ fun InicioScreen(
                     MetricCard(
                         title = activeScope.shortLabel,
                         value = state.scopedPlazas.size.toString(),
-                        subtitle = if (activeScope == GlobalSpecialtyScope.TODAS) "plazas en total" else "de ${state.allPlazas.size} plazas",
+                        subtitle = when {
+                            activeScope != GlobalSpecialtyScope.TODAS -> "de ${state.allPlazas.size} plazas"
+                            showAllHistory -> "plazas (todo histórico)"
+                            latestOfferedConv != null -> "último listado (${MadridTime.formatDisplayDate(latestOfferedConv.fechaAdjudicacion)})"
+                            else -> "plazas ofertadas"
+                        },
                         icon = Icons.Outlined.School,
                         accent = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier
@@ -287,7 +301,7 @@ fun InicioScreen(
                         }
                     }
 
-                    if (latestConv == null) {
+                    if (latestOfferedConv == null) {
                         Spacer(modifier = Modifier.height(6.dp))
                         val emptyText = when (state.cloudLiveStatus) {
                             is CloudLiveStatus.SignedOut ->
@@ -317,9 +331,25 @@ fun InicioScreen(
                             }
                         }
                     } else {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        // 1. Siempre primero: adjudicación continua (plazas ofertadas)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            StatusPill(
+                                label = "Adjudicación continua",
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                            Text(
+                                text = MadridTime.formatDisplayDate(latestOfferedConv.fechaAdjudicacion),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = latestConv.titulo,
+                            text = latestOfferedConv.titulo,
                             style = MaterialTheme.typography.bodyLarge,
                             fontWeight = FontWeight.Medium,
                             maxLines = 2,
@@ -328,9 +358,9 @@ fun InicioScreen(
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = buildString {
-                                append(MadridTime.formatDisplayDate(latestConv.fechaDocumento))
-                                if (latestConv.pdfPageCount > 0) {
-                                    append(" · ${latestConv.pdfPageCount} hojas útiles")
+                                append("Doc.: ").append(MadridTime.formatDisplayDate(latestOfferedConv.fechaDocumento))
+                                if (latestOfferedConv.pdfPageCount > 0) {
+                                    append(" · ${latestOfferedConv.pdfPageCount} hojas útiles")
                                 }
                             },
                             style = MaterialTheme.typography.bodySmall,
@@ -355,16 +385,79 @@ fun InicioScreen(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Ver plazas", maxLines = 1)
                             }
-                            if (latestConv.pdfLocalPath.isNotBlank() || latestConv.pdfUrl.isNotBlank()) {
+                            if (latestOfferedConv.pdfLocalPath.isNotBlank() || latestOfferedConv.pdfUrl.isNotBlank()) {
                                 OutlinedButton(
-                                    onClick = { onOpenConvocatoriaPdf(latestConv) },
+                                    onClick = { onOpenConvocatoriaPdf(latestOfferedConv) },
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(48.dp)
+                                        .testTag("home_open_latest_oferta_pdf")
                                 ) {
                                     Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text(if (latestConv.pdfLocalPath.isNotBlank()) "Abrir PDF" else "PDF (4 esp.)", maxLines = 1)
+                                    Text(if (latestOfferedConv.pdfLocalPath.isNotBlank()) "Abrir PDF" else "PDF (4 esp.)", maxLines = 1)
+                                }
+                            }
+                        }
+
+                        // 2. Opcional en segundo lugar: resolución de profesores de la MISMA fecha
+                        if (matchingResolucionConv != null) {
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                StatusPill(
+                                    label = "Resolución profesores",
+                                    color = vacanteColor()
+                                )
+                                Text(
+                                    text = MadridTime.formatDisplayDate(matchingResolucionConv.fechaAdjudicacion),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = matchingResolucionConv.titulo,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = buildString {
+                                    append("Doc.: ").append(MadridTime.formatDisplayDate(matchingResolucionConv.fechaDocumento))
+                                    if (matchingResolucionConv.matchingRowsExtracted > 0) {
+                                        append(" · ${matchingResolucionConv.matchingRowsExtracted} adj. anonimizadas")
+                                    }
+                                    if (matchingResolucionConv.pdfPageCount > 0) {
+                                        append(" · ${matchingResolucionConv.pdfPageCount} hojas útiles")
+                                    }
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (matchingResolucionConv.pdfLocalPath.isNotBlank() || matchingResolucionConv.pdfUrl.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                OutlinedButton(
+                                    onClick = { onOpenConvocatoriaPdf(matchingResolucionConv) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("home_open_latest_resolucion_pdf")
+                                ) {
+                                    Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (matchingResolucionConv.pdfLocalPath.isNotBlank()) {
+                                            "Abrir resolución (PDF)"
+                                        } else {
+                                            "Ver resolución PDF (4 esp.)"
+                                        },
+                                        maxLines = 1
+                                    )
                                 }
                             }
                         }
@@ -548,7 +641,11 @@ private fun GlobalSpecialtyScopeCard(
     selectedScope: GlobalSpecialtyScope,
     totalAll: Int,
     countsByGroup: Map<String, Int>,
-    onSelect: (GlobalSpecialtyScope) -> Unit
+    showAllHistory: Boolean,
+    latestDateIso: String?,
+    fullHistoryTotalCount: Int,
+    onSelect: (GlobalSpecialtyScope) -> Unit,
+    onToggleShowAllHistory: (Boolean) -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -603,6 +700,39 @@ private fun GlobalSpecialtyScopeCard(
                         modifier = Modifier
                             .height(48.dp)
                             .testTag("global_scope_chip_${scope.name.lowercase()}")
+                    )
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onToggleShowAllHistory(!showAllHistory) }
+                    .padding(vertical = 2.dp)
+                    .testTag("checkbox_show_all_history_row"),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(
+                    checked = showAllHistory,
+                    onCheckedChange = onToggleShowAllHistory,
+                    modifier = Modifier.testTag("checkbox_show_all_history")
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Ver Todo Histórico",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = when {
+                            showAllHistory -> "Mostrando $fullHistoryTotalCount plazas de todo el histórico en Inicio, Plazas y Mapa."
+                            !latestDateIso.isNullOrBlank() -> "Mostrando solo el último listado ofertado (${MadridTime.formatDisplayDate(latestDateIso)})."
+                            else -> "Desmarcado: muestra solo el último listado ofertado."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }

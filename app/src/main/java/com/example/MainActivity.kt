@@ -380,6 +380,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenTab = vm::selectTab,
                                 onOpenPdfArchive = vm::openPdfArchive,
                                 onSelectGlobalScope = vm::setGlobalSpecialtyScope,
+                                onToggleShowAllHistory = vm::setShowAllHistory,
                                 onOpenLocalPdf = vm::openLocalPdf,
                                 onOpenConvocatoriaPdf = vm::openConvocatoriaPdfOrUrl,
                                 onAskAi = vm::askAi,

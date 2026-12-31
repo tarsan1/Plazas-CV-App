@@ -3,11 +3,13 @@ package com.example.ai
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.provider.Settings
 import android.util.Log
 import com.example.BuildConfig
 import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 
 private const val TAG = "AppCheckInit"
@@ -15,6 +17,7 @@ private const val TAG = "AppCheckInit"
 private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
 private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store."
 private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
+private const val LEGACY_BAD_ANDROID_ID = "9774d56d682e549c"
 
 fun getAppCheckPersistenceKey(context: Context): String {
     val firebaseApp = if (FirebaseApp.getApps(context).isEmpty()) {
@@ -30,19 +33,32 @@ fun getAppCheckPrefs(context: Context): SharedPreferences {
     return context.getSharedPreferences("$DEBUG_STORE_PREFIX$persistenceKey", Context.MODE_PRIVATE)
 }
 
+private fun deriveStableDeviceDebugToken(context: Context): String {
+    val androidId = try {
+        Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)?.trim()
+    } catch (_: Exception) {
+        null
+    }
+    if (androidId.isNullOrEmpty() || androidId == LEGACY_BAD_ANDROID_ID) {
+        return UUID.randomUUID().toString()
+    }
+    val seed = "plazas-docentes-cv:appcheck:${getAppCheckPersistenceKey(context)}:$androidId"
+    return UUID.nameUUIDFromBytes(seed.toByteArray(StandardCharsets.UTF_8)).toString()
+}
+
 /**
- * Returns the stable App Check debug token currently assigned to this app installation.
- * If one does not exist yet, generates a standard UUID, saves it synchronously (.commit()),
- * and returns it. This is the exact token that must be registered under:
- * Firebase Console -> App Check -> Apps -> Plazas Docentes CV -> Administrar tokens de depuración
+ * Returns the stable App Check debug token currently assigned to this phone.
+ * When none is saved yet, derives a deterministic UUID v3 from ANDROID_ID (scoped to this
+ * device + signing key on Android 8+) so it stays identical even after uninstall/reinstall
+ * or clearing app data, as long as the APK uses the same permanent signing key.
  */
 fun getOrGenerateAppCheckDebugToken(context: Context): String {
     val prefs = getAppCheckPrefs(context)
     var token = prefs.getString(DEBUG_SECRET_KEY, null)?.trim()
     if (token.isNullOrEmpty()) {
-        token = UUID.randomUUID().toString()
+        token = deriveStableDeviceDebugToken(context)
         prefs.edit().putString(DEBUG_SECRET_KEY, token).commit()
-        Log.i(TAG, "Generated and persisted stable App Check debug token: $token")
+        Log.i(TAG, "Persisted stable App Check debug token: $token")
     }
     return token
 }

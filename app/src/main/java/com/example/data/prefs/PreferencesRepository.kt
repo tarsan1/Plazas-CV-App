@@ -33,6 +33,7 @@ class PreferencesRepository(private val context: Context) {
         val NOTIFIED_SPECIALTIES = stringSetPreferencesKey("notified_specialties")
         val SILENT_MODE = booleanPreferencesKey("silent_mode")
         val NOTIFY_ON_NEW_DOCUMENT = booleanPreferencesKey("notify_on_new_document")
+        val NOTIFY_ON_RESOLUCION = booleanPreferencesKey("notify_on_resolucion")
         val NOTIFY_ON_ERRORS = booleanPreferencesKey("notify_on_errors")
         val NOTIFY_ON_UPDATED_VERSION = booleanPreferencesKey("notify_on_updated_version")
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -48,6 +49,7 @@ class PreferencesRepository(private val context: Context) {
         val USE_SERVER_FEED = booleanPreferencesKey("use_server_feed")
         val SERVER_FEED_ETAG = stringPreferencesKey("server_feed_etag")
         val GLOBAL_SPECIALTY_SCOPE = stringPreferencesKey("global_specialty_scope")
+        val SHOW_ALL_HISTORY = booleanPreferencesKey("show_all_history")
         val KEEP_ONLY_LATEST_LOCAL_PDF = booleanPreferencesKey("keep_only_latest_local_pdf")
         val AUTO_FIRESTORE_BACKUP = booleanPreferencesKey("auto_firestore_backup")
     }
@@ -80,6 +82,7 @@ class PreferencesRepository(private val context: Context) {
             notifiedSpecialties = notified,
             silentMode = prefs[Keys.SILENT_MODE] ?: false,
             notifyOnNewDocument = prefs[Keys.NOTIFY_ON_NEW_DOCUMENT] ?: true,
+            notifyOnResolucion = prefs[Keys.NOTIFY_ON_RESOLUCION] ?: true,
             notifyOnErrors = prefs[Keys.NOTIFY_ON_ERRORS] ?: false,
             notifyOnUpdatedVersion = prefs[Keys.NOTIFY_ON_UPDATED_VERSION] ?: true,
             themeMode = themeMode,
@@ -96,6 +99,7 @@ class PreferencesRepository(private val context: Context) {
             useServerFeed = prefs[Keys.USE_SERVER_FEED] ?: true,
             serverFeedEtag = prefs[Keys.SERVER_FEED_ETAG] ?: "",
             globalSpecialtyScope = GlobalSpecialtyScope.fromNameOrDefault(prefs[Keys.GLOBAL_SPECIALTY_SCOPE]),
+            showAllHistory = prefs[Keys.SHOW_ALL_HISTORY] ?: false,
             keepOnlyLatestLocalPdf = prefs[Keys.KEEP_ONLY_LATEST_LOCAL_PDF] ?: false,
             autoFirestoreBackup = prefs[Keys.AUTO_FIRESTORE_BACKUP] ?: true
         )
@@ -118,6 +122,7 @@ class PreferencesRepository(private val context: Context) {
             prefs[Keys.NOTIFIED_SPECIALTIES] = next.notifiedSpecialties
             prefs[Keys.SILENT_MODE] = next.silentMode
             prefs[Keys.NOTIFY_ON_NEW_DOCUMENT] = next.notifyOnNewDocument
+            prefs[Keys.NOTIFY_ON_RESOLUCION] = next.notifyOnResolucion
             prefs[Keys.NOTIFY_ON_ERRORS] = next.notifyOnErrors
             prefs[Keys.NOTIFY_ON_UPDATED_VERSION] = next.notifyOnUpdatedVersion
             prefs[Keys.THEME_MODE] = next.themeMode.name
@@ -133,6 +138,7 @@ class PreferencesRepository(private val context: Context) {
             prefs[Keys.USE_SERVER_FEED] = next.useServerFeed
             prefs[Keys.SERVER_FEED_ETAG] = next.serverFeedEtag
             prefs[Keys.GLOBAL_SPECIALTY_SCOPE] = next.globalSpecialtyScope.name
+            prefs[Keys.SHOW_ALL_HISTORY] = next.showAllHistory
             prefs[Keys.KEEP_ONLY_LATEST_LOCAL_PDF] = next.keepOnlyLatestLocalPdf
             prefs[Keys.AUTO_FIRESTORE_BACKUP] = next.autoFirestoreBackup
         }

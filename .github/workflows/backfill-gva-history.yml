@@ -9,9 +9,9 @@ on:
         default: true
         type: boolean
       gemini_model:
-        description: 'Modelo Gemini principal gratuito (fallback automático a gemini-3.5-flash-lite)'
+        description: 'Modelo Gemini principal gratuito (fallback: gemini-4-hydrogen → gemini-3.5-flash-lite)'
         required: false
-        default: 'gemini-4-hydrogen'
+        default: 'gemini-helium'
         type: string
       target_email:
         description: 'Email de Google opcional en Firebase (vacío = detectar usuarios automáticamente)'

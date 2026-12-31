@@ -1265,6 +1265,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 repo.pruneOldLocalPdfs(keepLatest = 1)
                 refreshStorageUsage()
             }
+            if (before.notifyOnNewDocument != after.notifyOnNewDocument ||
+                before.notifyOnResolucion != after.notifyOnResolucion
+            ) {
+                com.example.data.notifications.FcmTopicManager.syncTopics(
+                    notifyOnOferta = after.notifyOnNewDocument,
+                    notifyOnResolucion = after.notifyOnResolucion
+                )
+            }
             MonitoringScheduler.syncSchedule(app)
             refreshScheduleStatus()
         }

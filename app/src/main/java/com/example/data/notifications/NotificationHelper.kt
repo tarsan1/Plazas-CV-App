@@ -242,6 +242,75 @@ class NotificationHelper(
         }
     }
 
+    suspend fun showFcmPushNotification(
+        kind: String,
+        pdfSha256: String,
+        fechaAdjudicacion: String,
+        title: String,
+        body: String,
+        totalCount: Int,
+        notifiedSpecialties: Set<String>,
+        silent: Boolean = false
+    ): Boolean {
+        val cleanSha = pdfSha256.trim()
+        val isResolucion = kind.equals("RESOLUCION", ignoreCase = true)
+        val suffix = if (isResolucion) "RES" else "NEW"
+        val dedupKey = if (cleanSha.isNotEmpty()) {
+            "${cleanSha}_${suffix}_${notifiedSpecialties.sorted().joinToString(",")}"
+        } else {
+            "FCM_${suffix}_${fechaAdjudicacion}_${title.hashCode()}"
+        }
+        if (notificationLogDao.getByDedupKey(dedupKey) != null) {
+            return false
+        }
+
+        val notifId = if (cleanSha.isNotEmpty()) {
+            (cleanSha.hashCode() and 0x7FFFFFFF).coerceAtLeast(3000)
+        } else {
+            (System.currentTimeMillis() and 0x7FFFFFFF).toInt().coerceAtLeast(3000)
+        }
+
+        notificationLogDao.insert(
+            NotificationLogEntity(
+                dedupKey = dedupKey,
+                convocatoriaId = 0L,
+                sentAtMillis = System.currentTimeMillis(),
+                title = title,
+                body = body,
+                plazasCount = totalCount.coerceAtLeast(0)
+            )
+        )
+
+        if (!hasNotificationPermission()) return false
+
+        val openIntent = PendingIntent.getActivity(
+            context,
+            notifId,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra("open_tab", if (isResolucion) "INICIO" else "PLAZAS")
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_PLAZAS)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setSilent(silent)
+            .setContentIntent(openIntent)
+
+        return try {
+            NotificationManagerCompat.from(context).notify(notifId, builder.build())
+            true
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
     fun sendTestNotification(silent: Boolean = false): Boolean {
         if (!hasNotificationPermission()) return false
         val openIntent = PendingIntent.getActivity(

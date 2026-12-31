@@ -37,7 +37,8 @@ DEFAULT_PUBLIC_COLLECTION = "convocatorias_publicas"
 MAX_PLAZAS_PER_CHUNK = 150
 MAX_PDF_RAW_BYTES_PER_CHUNK = 450_000  # ~600 KB base64, safely under Firestore 1 MB limit
 MAX_TRIMMED_PDF_BYTES = 12 * 1024 * 1024
-DEFAULT_PRIMARY_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_PRIMARY_GEMINI_MODEL = "gemini-helium"
+DEFAULT_SECONDARY_GEMINI_MODEL = "gemini-4-hydrogen"
 DEFAULT_FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
 TMP_PDF = "/tmp/gva_admin_current.pdf"
 UA = "PlazasDocentesCV-AdminSync/1.0 (GitHub Actions)"
@@ -1020,8 +1021,8 @@ def _strip_json_fences(raw: str) -> str:
 
 def _thinking_config_for_model(model_name: str) -> dict[str, str]:
     low = (model_name or "").lower()
-    if "hydrogen" in low:
-        # gemini-4-hydrogen rejects MINIMAL with HTTP 400; LOW balances intelligence and speed.
+    if "hydrogen" in low or "helium" in low:
+        # gemini-helium & gemini-4-hydrogen use LOW for high quality + fast turnaround under free quotas.
         return {"thinkingLevel": "LOW"}
     return {"thinkingLevel": "MINIMAL"}
 
@@ -1034,15 +1035,19 @@ def call_gemini_smart(
     max_output_tokens: int = 8192,
 ) -> tuple[dict[str, Any] | None, str]:
     """
-    Calls the most capable free Gemini model (`gemini-4-hydrogen`, thinkingLevel=LOW)
-    with automatic failover to `gemini-3.5-flash-lite` (thinkingLevel=MINIMAL) on
-    transient errors (429/503/504/timeout).
+    Calls the smartest FREE Gemini model (`gemini-helium`, thinkingLevel=LOW)
+    with automatic failover to `gemini-4-hydrogen` (`LOW`) and `gemini-3.5-flash-lite` (`MINIMAL`)
+    on transient errors (429/503/504/timeout).
     """
     if not api_key:
         return None, ""
 
     candidates: list[str] = []
-    for m in (primary_model.strip() or DEFAULT_PRIMARY_GEMINI_MODEL, fallback_model):
+    for m in (
+        primary_model.strip() or DEFAULT_PRIMARY_GEMINI_MODEL,
+        DEFAULT_SECONDARY_GEMINI_MODEL,
+        fallback_model,
+    ):
         if m and m not in candidates:
             candidates.append(m)
 
@@ -1079,7 +1084,7 @@ def call_gemini_smart(
             except Exception:
                 pass
             print(f"::warning::Gemini ({model_name}) HTTP {exc.code}: {detail}")
-            if exc.code in (400, 401, 403) and idx == 0 and "hydrogen" not in model_name.lower():
+            if exc.code in (400, 401, 403) and idx == 0 and "hydrogen" not in model_name.lower() and "helium" not in model_name.lower():
                 break
         except Exception as exc:
             print(f"::warning::Gemini ({model_name}) falló: {exc}")
@@ -1364,6 +1369,84 @@ def write_convocatoria_to_firestore(
     return True, len(chunks), len(plazas)
 
 
+def send_fcm_topic_push(
+    is_resolucion: bool,
+    sha256: str,
+    fecha_adjudicacion: str,
+    file_name: str,
+    pdf_url: str,
+    plazas: list[dict[str, Any]],
+) -> bool:
+    """
+    Sends a high-priority data-only FCM push directly to the Plazas Docentes CV Android app
+    using the already-authenticated firebase_admin SDK (no extra secrets needed).
+    - Topic `plazas_oferta` for new provisional plaza offerings
+    - Topic `plazas_resolucion` for new Maestros resolution documents
+    """
+    try:
+        from firebase_admin import messaging
+
+        topic = "plazas_resolucion" if is_resolucion else "plazas_oferta"
+        counts: dict[str, int] = {}
+        for p in plazas:
+            g = str(p.get("especialidadGrupo") or "").strip()
+            if g:
+                counts[g] = counts.get(g, 0) + 1
+        total_count = len(plazas)
+        display_date = format_display_date(fecha_adjudicacion) if fecha_adjudicacion else ""
+        label_map = {
+            "PRIMARIA": "Primaria",
+            "INFANTIL": "Infantil",
+            "INGLES": "Inglés",
+            "FPA": "FPA",
+        }
+        breakdown = ", ".join(
+            f"{label_map.get(k, k)}: {v}"
+            for k, v in sorted(counts.items(), key=lambda item: -item[1])
+        )
+        if is_resolucion:
+            title = f"Nueva resolución de profesores ({display_date})" if display_date else "Nueva resolución de profesores"
+            body = (
+                f"{breakdown}. Se ha publicado la resolución de Maestros ({total_count} adj. anonimizadas)."
+                if breakdown
+                else f"Se ha publicado una nueva resolución de Maestros ({total_count} adj. anonimizadas)."
+            )
+            kind = "RESOLUCION"
+        else:
+            title = f"{total_count} nuevas plazas ofertadas ({display_date})" if display_date else f"{total_count} nuevas plazas ofertadas"
+            body = (
+                f"{breakdown}. Toca para consultar el listado provisional."
+                if breakdown
+                else f"Nuevo listado provisional publicado desde {file_name}."
+            )
+            kind = "OFERTA"
+
+        message = messaging.Message(
+            topic=topic,
+            data={
+                "kind": kind,
+                "sha256": sha256,
+                "fechaAdjudicacion": fecha_adjudicacion,
+                "title": title[:160],
+                "body": body[:400],
+                "totalCount": str(total_count),
+                "countsJson": json.dumps(counts, ensure_ascii=False),
+                "pdfUrl": pdf_url[:500],
+                "fileName": file_name[:160],
+            },
+            android=messaging.AndroidConfig(
+                priority="high",
+                ttl=datetime.timedelta(days=2),
+            ),
+        )
+        msg_id = messaging.send(message)
+        print(f"FCM enviado al topic '{topic}' ({total_count} filas): {msg_id}")
+        return True
+    except Exception as exc:
+        print(f"::warning::No se pudo enviar notificación FCM: {exc}")
+        return False
+
+
 def process_single_pdf_target(
     db: Any,
     collection_ref: Any,
@@ -1441,6 +1524,15 @@ def process_single_pdf_target(
         ai_meta=ai_meta,
         ai_model_used=ai_model_used,
     )
+    if wrote and plaza_count > 0 and dest_label == (os.environ.get("FIRESTORE_TARGET_COLLECTION", "").strip() or DEFAULT_PUBLIC_COLLECTION):
+        send_fcm_topic_push(
+            is_resolucion=is_resolucion,
+            sha256=sha256,
+            fecha_adjudicacion=str(extracted.get("fechaAdjudicacion") or ""),
+            file_name=file_name,
+            pdf_url=pdf_url,
+            plazas=extracted.get("plazas") or [],
+        )
     return wrote, chunk_count, plaza_count, file_name
 
 

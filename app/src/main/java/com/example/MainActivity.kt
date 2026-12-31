@@ -319,8 +319,13 @@ class MainActivity : ComponentActivity() {
                         notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }
                 }
-                if (intent?.getStringExtra("open_tab") == "PLAZAS") {
-                    vm.selectTab(AppTab.PLAZAS)
+                val app = application as? PlazasApp
+                if (app != null) {
+                    com.example.data.notifications.FcmTopicManager.syncFromPreferences(app.container.prefs)
+                }
+                when (intent?.getStringExtra("open_tab")) {
+                    "PLAZAS" -> vm.selectTab(AppTab.PLAZAS)
+                    "INICIO" -> vm.selectTab(AppTab.INICIO)
                 }
             }
 

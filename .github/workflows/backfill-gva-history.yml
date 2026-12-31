@@ -9,9 +9,9 @@ on:
         default: true
         type: boolean
       gemini_model:
-        description: 'Modelo Gemini opcional (si existe secret GEMINI_API_KEY)'
+        description: 'Modelo Gemini principal gratuito (fallback automático a gemini-3.5-flash-lite)'
         required: false
-        default: 'gemini-3.5-flash-lite'
+        default: 'gemini-4-hydrogen'
         type: string
       target_email:
         description: 'Email de Google opcional en Firebase (vacío = detectar usuarios automáticamente)'
@@ -39,10 +39,10 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Instalar dependencias (firebase-admin y pdfminer.six)
+      - name: Instalar dependencias (firebase-admin, pdfminer.six y pypdf)
         run: |
           python3 -m pip install --quiet --upgrade pip
-          python3 -m pip install --quiet firebase-admin pdfminer.six
+          python3 -m pip install --quiet firebase-admin pdfminer.six pypdf
 
       - name: Ejecutar backfill histórico de Maestros (sin lis_sec)
         env:

@@ -162,9 +162,9 @@ def call_gemini_analyze(
     extract_rows: bool,
     api_key: str,
     model_name: str,
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any] | None, str]:
     if not api_key:
-        return None
+        return None, ""
     prompt = (
         f"Archivo: {entry['fileName']}\n"
         f"URL: {entry['url']}\n"
@@ -180,27 +180,15 @@ def call_gemini_analyze(
         "PRIVACIDAD OBLIGATORIA: PROHIBIDO devolver nombres, apellidos, DNI, NIF o NIE de docentes en ningún campo. "
         "Usa listados de adjudicación/participantes SOLO para indicar de forma anónima si la plaza fue adjudicada (fueAdjudicada=true, situacionPlaza=ADJUDICADA) o quedó sin cubrir.\n"
         "No inventes datos.\n\nTEXTO DEL PDF:\n"
-        + sample_text[:18000]
+        + sample_text[:24000]
     )
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 8192},
-    }
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
+    return core.call_gemini_smart(
+        prompt=prompt,
+        api_key=api_key,
+        primary_model=model_name or core.DEFAULT_PRIMARY_GEMINI_MODEL,
+        fallback_model=core.DEFAULT_FALLBACK_GEMINI_MODEL,
+        max_output_tokens=8192,
     )
-    try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        text = body["candidates"][0]["content"]["parts"][0]["text"]
-        return json.loads(text)
-    except Exception as exc:
-        print(f"::warning::Gemini falló para {entry['fileName']}: {exc}")
-        return None
 
 
 def write_historical_doc(
@@ -214,7 +202,10 @@ def write_historical_doc(
     page_count: int,
     total_rows: int,
     ai_meta: dict[str, Any] | None,
+    ai_model_used: str,
     rows: list[dict[str, Any]],
+    trimmed_pdf_bytes: bytes = b"",
+    trimmed_pdf_pages: int = 0,
 ) -> tuple[str, int, str]:
     from google.cloud import firestore
 
@@ -225,6 +216,9 @@ def write_historical_doc(
     if existing_snap.exists:
         edata = existing_snap.to_dict() or {}
         if int(edata.get("chunkCount") or 0) == expected_chunks:
+            if not edata.get("hasTrimmedPdf") and trimmed_pdf_bytes:
+                core.upload_trimmed_pdf_chunks(doc_ref, owner_uid, sha256, trimmed_pdf_bytes, trimmed_pdf_pages)
+                return "SAVED", len(rows), f"PDF recortado añadido a {doc_id} ({trimmed_pdf_pages} págs)."
             return "DUPLICATE", 0, f"Ya existe como {doc_id} (duplicado SHA-256)."
 
     ai = ai_meta or {}
@@ -269,6 +263,11 @@ def write_historical_doc(
         "aiAnalyzed": bool(ai_meta is not None),
         "aiSummary": resumen,
         "notaValidacion": nota_val,
+        "aiModelUsed": ai_model_used[:64],
+        "hasTrimmedPdf": False,
+        "trimmedPdfChunkCount": 0,
+        "trimmedPdfSizeBytes": 0,
+        "trimmedPdfPageCount": 0,
         "totalRowsInPdf": int(total_rows),
         "matchingRowsExtracted": len(rows),
         "chunkCount": 0,
@@ -311,7 +310,10 @@ def write_historical_doc(
     if chunks:
         doc_ref.update({"chunkCount": len(chunks), "updatedAt": firestore.SERVER_TIMESTAMP})
 
-    return "SAVED", len(rows), f"{doc_type} ({caracter}) v{version_number}: {len(rows)} filas"
+    if trimmed_pdf_bytes:
+        core.upload_trimmed_pdf_chunks(doc_ref, owner_uid, sha256, trimmed_pdf_bytes, trimmed_pdf_pages)
+
+    return "SAVED", len(rows), f"{doc_type} ({caracter}) v{version_number}: {len(rows)} filas ({trimmed_pdf_pages} págs PDF)"
 
 
 def main() -> int:
@@ -325,7 +327,7 @@ def main() -> int:
     target_email = os.environ.get("FIREBASE_TARGET_EMAIL", "").strip()
     target_col = os.environ.get("FIRESTORE_TARGET_COLLECTION", "").strip() or core.DEFAULT_PUBLIC_COLLECTION
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    gemini_model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+    gemini_model = os.environ.get("GEMINI_MODEL", core.DEFAULT_PRIMARY_GEMINI_MODEL).strip() or core.DEFAULT_PRIMARY_GEMINI_MODEL
     discover_stepv = os.environ.get("DISCOVER_STEPV", "false").strip().lower() == "true"
 
     entries: list[dict[str, Any]] = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -398,7 +400,7 @@ def main() -> int:
                 except Exception as exc:
                     print(f"::warning::Extractor resolución falló en {fname}: {exc}")
 
-            ai_meta = call_gemini_analyze(
+            ai_meta, ai_model_used = call_gemini_analyze(
                 entry=entry,
                 sample_text=plain_text,
                 extract_rows=(len(rows) == 0),
@@ -474,6 +476,9 @@ def main() -> int:
                     })
                 total_rows = len(rows)
 
+            target_pages = sorted({int(r.get("pdfPage") or 0) for r in rows if int(r.get("pdfPage") or 0) >= 1})
+            trimmed_pdf_bytes, trimmed_pdf_pages = core.trim_pdf_to_pages(tmp_path, target_pages)
+
             any_saved_this_doc = False
             last_status = "DUPLICATE"
             last_count = 0
@@ -490,7 +495,10 @@ def main() -> int:
                     page_count=page_count,
                     total_rows=total_rows,
                     ai_meta=ai_meta,
+                    ai_model_used=ai_model_used,
                     rows=rows,
+                    trimmed_pdf_bytes=trimmed_pdf_bytes,
+                    trimmed_pdf_pages=trimmed_pdf_pages,
                 )
                 last_status, last_count, last_msg = status, count, msg
                 if status == "SAVED":
@@ -518,7 +526,10 @@ def main() -> int:
                 "caracter": str((ai_meta or {}).get("caracter") or entry.get("caracter") or ""),
                 "status": status,
                 "rows": count,
+                "trimmedPdfPages": trimmed_pdf_pages,
+                "trimmedPdfBytes": len(trimmed_pdf_bytes),
                 "aiAnalyzed": ai_meta is not None,
+                "aiModelUsed": ai_model_used,
                 "message": msg,
             })
         finally:

@@ -442,7 +442,40 @@ class AppRepository(
     }
 
     /**
-     * Downloads the published GVA PDF into a temporary cache file, extracts ONLY the pages
+     * Saves a pre-trimmed 4-specialty PDF downloaded directly from Firestore (`pdf_chunks`)
+     * into the local cache directory without running any PDF transformation on the phone.
+     */
+    suspend fun savePreTrimmedPdfToCache(
+        fechaAdjudicacion: String,
+        sha256: String,
+        pdfBytes: ByteArray,
+        fallbackPageCount: Int = 1
+    ): TrimPdfOpenResult = withContext(Dispatchers.IO) {
+        if (pdfBytes.isEmpty()) {
+            return@withContext TrimPdfOpenResult.Unavailable("El PDF descargado está vacío.")
+        }
+        val cleanSha = sha256.lowercase().replace(Regex("[^a-z0-9]"), "").ifBlank { "doc" }
+        val targetFile = File(pdfArchiveDir, "${fechaAdjudicacion}_${cleanSha.take(12)}_4esp.pdf")
+        return@withContext try {
+            targetFile.parentFile?.mkdirs()
+            FileOutputStream(targetFile).use { it.write(pdfBytes) }
+            val pageCount = runCatching {
+                com.tom_roush.pdfbox.pdmodel.PDDocument.load(targetFile).use { it.numberOfPages }
+            }.getOrDefault(fallbackPageCount.coerceAtLeast(1))
+            TrimPdfOpenResult.Ready(
+                file = targetFile,
+                savedPageCount = pageCount,
+                totalSourcePages = pageCount,
+                fromCache = false
+            )
+        } catch (e: Exception) {
+            targetFile.delete()
+            TrimPdfOpenResult.Unavailable("No se pudo guardar el PDF recortado: ${e.message ?: "error"}")
+        }
+    }
+
+    /**
+     * Legacy fallback: downloads the published GVA PDF into a temporary cache file, extracts ONLY the pages
      * containing any of the 4 allowed Maestros specialties (120, 121, 128, 153) into `filesDir/pdfs/`,
      * and deletes the temporary full PDF immediately in `finally`.
      */

@@ -92,7 +92,7 @@ fun HistoricalImportCard(
             }
 
             Text(
-                text = "Analiza con IA y guarda de forma anónima (sin nombres ni DNI) los ${state.totalCount} enlaces oficiales del Cuerpo de Maestros (sin lis_sec ni difícil cobertura). Conserva versiones distintas sin mezclar provisionales ni definitivos, mide qué plazas se cubren enseguida o se repiten y registra cualquier enlace que falle.",
+                text = "El histórico completo 2020–2026 y los PDFs recortados (solo tus 4 especialidades de Maestros) se sirven automáticamente desde la base de datos compartida para cualquier cuenta de Google, sin procesar nada en el móvil. Usa este panel solo como respaldo manual si quieres comprobar o importar un enlace nuevo.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

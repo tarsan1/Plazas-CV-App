@@ -105,6 +105,11 @@ class FirestoreCloudSyncViewModel(
         _syncMessage.value = null
     }
 
+    suspend fun downloadTrimmedPdf(
+        sha256: String,
+        docIdHint: String? = null
+    ): Result<ByteArray> = cloudRepo.downloadTrimmedPdfFromCloud(sha256 = sha256, docIdHint = docIdHint)
+
     suspend fun uploadParsedConvocatoria(
         parsed: MemoryPdfParseResult.Parsed
     ): Result<CloudUploadResult> {

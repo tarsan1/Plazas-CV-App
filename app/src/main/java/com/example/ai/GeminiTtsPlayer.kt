@@ -54,13 +54,13 @@ class GeminiTtsPlayer(private val context: Context) {
     suspend fun speakSpanish(text: String): TtsPlaybackResult {
         stop()
         isStopped = false
-        val cleanText = text.trim().take(1500)
+        val cleanText = sanitizeForSpeech(text).take(1500)
         if (cleanText.isEmpty()) return TtsPlaybackResult.Error("No hay texto para leer.")
 
         return try {
-            val prompt = "Lee el siguiente texto en voz alta en español de España, con tono natural, claro y cercano, sin añadir comentarios extra:\n$cleanText"
+            // Pass ONLY the text to be spoken: Gemini TTS reads the prompt verbatim.
             val response = withTimeout(TTS_TIMEOUT_MS) {
-                ttsModel.generateContent(prompt)
+                ttsModel.generateContent(cleanText)
             }
 
             if (isStopped) return TtsPlaybackResult.Completed
@@ -231,6 +231,24 @@ class GeminiTtsPlayer(private val context: Context) {
         this as? com.google.firebase.ai.type.InlineDataPart
 
     companion object {
+        internal fun sanitizeForSpeech(raw: String): String {
+            var cleaned = raw.trim()
+            cleaned = cleaned.replace(
+                Regex("""^(?:lee\s+el\s+siguiente\s+texto[^\n:]*:\s*|respuesta\s+hablada\s*:\s*|explicaci[oó]n\s+hablada\s*:\s*|spokenanswer\s*:\s*)""", RegexOption.IGNORE_CASE),
+                ""
+            )
+            cleaned = cleaned
+                .replace(Regex("""```[\s\S]*?```"""), " ")
+                .replace(Regex("""[*_`#~]+"""), "")
+                .replace(Regex("""\[(.*?)]\([^)]*\)"""), "$1")
+                .replace(Regex("""(?m)^\s*[-•]\s+"""), "")
+                .replace(Regex("""\s*\n+\s*"""), ". ")
+                .replace(Regex("""\.\s*\."""), ".")
+                .replace(Regex("""\s{2,}"""), " ")
+                .trim()
+            return cleaned
+        }
+
         @Suppress("unused")
         fun pcmToWav(pcm: ByteArray, sampleRate: Int = 24000, channels: Int = 1, bitsPerSample: Int = 16): ByteArray {
             val byteRate = sampleRate * channels * bitsPerSample / 8

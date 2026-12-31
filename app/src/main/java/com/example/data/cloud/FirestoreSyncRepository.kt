@@ -1,7 +1,9 @@
 package com.example.data.cloud
 
 import android.content.Context
+import android.util.Base64
 import com.example.R
+import java.io.ByteArrayOutputStream
 import com.example.data.db.AppDatabase
 import com.example.data.db.CentroEntity
 import com.example.data.db.ConvocatoriaEntity
@@ -58,10 +60,9 @@ class FirestoreSyncRepository(
 
     fun observeCloudConvocatorias(userId: String): Flow<List<ConvocatoriaCloudDoc>> = flow {
         val uid = requireAuthenticatedUid(userId)
-        val path = "users/$uid/convocatorias"
+        val path = PUBLIC_CONVOCATORIAS_COLLECTION
         emitAll(
-            db.collection("users").document(uid)
-                .collection("convocatorias")
+            db.collection(PUBLIC_CONVOCATORIAS_COLLECTION)
                 .orderBy("fechaAdjudicacion", Query.Direction.DESCENDING)
                 .snapshots()
                 .map { snapshot ->
@@ -85,13 +86,15 @@ class FirestoreSyncRepository(
     }
 
     /**
-     * Real-time in-memory stream of all convocatorias & plazas from Firestore.
-     * Caches chunk arrays strictly in RAM (by docId + chunkCount) to avoid re-reading
-     * unchanged chunks while keeping ZERO convocatoria/plaza records in Room or disk cache.
+     * Real-time in-memory stream of all convocatorias & plazas from the shared
+     * read-only collection (`convocatorias_publicas`) so EVERY Google-signed-in user
+     * immediately sees the entire history and weekly updates with zero importing.
+     * Falls back to `users/{uid}/convocatorias` only when the shared collection is empty.
+     * Caches chunk arrays strictly in RAM to avoid re-reading unchanged chunks.
      */
     fun observeLiveHistory(userId: String): Flow<CloudHistoryData> = flow {
         val uid = requireAuthenticatedUid(userId)
-        val path = "users/$uid/convocatorias"
+        val path = PUBLIC_CONVOCATORIAS_COLLECTION
         data class ChunkCacheKey(
             val chunkCount: Int,
             val updatedAtSeconds: Long,
@@ -99,16 +102,29 @@ class FirestoreSyncRepository(
             val matchingRowsExtracted: Int
         )
         val chunkCache = HashMap<String, Pair<ChunkCacheKey, List<ExtractedPlaza>>>()
-        val convCol = db.collection("users").document(uid).collection("convocatorias")
+        val publicCol = db.collection(PUBLIC_CONVOCATORIAS_COLLECTION)
+        val userCol = db.collection("users").document(uid).collection("convocatorias")
 
         emitAll(
-            convCol.orderBy("fechaAdjudicacion", Query.Direction.DESCENDING)
+            publicCol.orderBy("fechaAdjudicacion", Query.Direction.DESCENDING)
                 .snapshots()
-                .map { snapshot ->
-                    val cloudDocs = snapshot.toObjects(
+                .map { publicSnapshot ->
+                    val publicDocs = publicSnapshot.toObjects(
                         ConvocatoriaCloudDoc::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                     )
+                    val (activeCol, cloudDocs) = if (publicDocs.isNotEmpty()) {
+                        publicCol to publicDocs
+                    } else {
+                        val legacySnap = userCol.orderBy("fechaAdjudicacion", Query.Direction.DESCENDING)
+                            .get()
+                            .await()
+                        userCol to legacySnap.toObjects(
+                            ConvocatoriaCloudDoc::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        )
+                    }
+                    val convCol = activeCol
                     val convEntities = mutableListOf<ConvocatoriaEntity>()
                     val plazasWithCentro = mutableListOf<PlazaConCentro>()
                     val centrosMap = LinkedHashMap<String, CentroEntity>()
@@ -810,7 +826,55 @@ class FirestoreSyncRepository(
         }
     }
 
+    /**
+     * Fetches a pre-trimmed 4-specialty PDF stored permanently in Firestore
+     * (`convocatorias_publicas/{docId}/pdf_chunks`) so the user's phone never has to
+     * download or transform the full raw GVA PDF.
+     */
+    suspend fun downloadTrimmedPdfFromCloud(
+        sha256: String,
+        docIdHint: String? = null
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        try {
+            requireAuthenticatedUid()
+            val docId = docIdHint?.takeIf { it.isNotBlank() } ?: docIdForSha(sha256)
+            val snap = db.collection(PUBLIC_CONVOCATORIAS_COLLECTION)
+                .document(docId)
+                .collection("pdf_chunks")
+                .orderBy("chunkIndex", Query.Direction.ASCENDING)
+                .get()
+                .await()
+
+            if (snap.isEmpty) {
+                return@withContext Result.failure(
+                    IllegalStateException("El PDF recortado todavía no está guardado en la base de datos.")
+                )
+            }
+            val out = ByteArrayOutputStream()
+            for (doc in snap.documents) {
+                val b64 = doc.getString("dataBase64").orEmpty()
+                if (b64.isNotBlank()) {
+                    out.write(Base64.decode(b64, Base64.DEFAULT))
+                }
+            }
+            val bytes = out.toByteArray()
+            if (bytes.size < 4 || bytes[0] != '%'.code.toByte() || bytes[1] != 'P'.code.toByte() ||
+                bytes[2] != 'D'.code.toByte() || bytes[3] != 'F'.code.toByte()
+            ) {
+                return@withContext Result.failure(
+                    IllegalStateException("El archivo PDF descargado de la base de datos no es válido.")
+                )
+            }
+            Result.success(bytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     companion object {
+        const val PUBLIC_CONVOCATORIAS_COLLECTION = "convocatorias_publicas"
         const val MAX_PLAZAS_PER_CHUNK = 150
         const val HISTORICAL_MAX_PLAZAS_PER_CHUNK = 100
 

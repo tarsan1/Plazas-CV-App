@@ -323,3 +323,79 @@ test("Owner can store optional historical Maestros metadata and AI analysis fiel
       })
   );
 });
+
+test("Shared convocatorias_publicas allows read for any authenticated user and denies unauth reads and all client writes", async () => {
+  const now = new Date(Date.now() - 2000);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const pubRef = ctx.firestore().collection("convocatorias_publicas").doc(CONV_DOC_ID);
+    await pubRef.set({
+      ...validConvPayload("gva_admin_sync", now),
+      hasTrimmedPdf: true,
+      trimmedPdfChunkCount: 1,
+      trimmedPdfSizeBytes: 1200,
+      trimmedPdfPageCount: 2,
+      aiModelUsed: "gemini-4-hydrogen",
+    });
+    await pubRef.collection("chunks").doc("chunk_0").set(validChunkPayload("gva_admin_sync", now));
+    await pubRef.collection("pdf_chunks").doc("chunk_0").set({
+      userId: "gva_admin_sync",
+      convSha256: SAMPLE_SHA,
+      chunkIndex: 0,
+      dataBase64: "JVBERi0xLjQK",
+      rawByteLength: 9,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  // Unauthenticated reads & writes must fail
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  await assertFails(unauthDb.collection("convocatorias_publicas").get());
+  await assertFails(unauthDb.collection("convocatorias_publicas").doc(CONV_DOC_ID).get());
+  await assertFails(unauthDb.collection("convocatorias_publicas").doc(CONV_DOC_ID).collection("chunks").get());
+  await assertFails(unauthDb.collection("convocatorias_publicas").doc(CONV_DOC_ID).collection("pdf_chunks").get());
+  await assertFails(
+    unauthDb.collection("convocatorias_publicas").doc("conv_hack").set(validConvPayload("hacker", now))
+  );
+
+  // Any Google-authenticated user (Alice or Bob) can read metadata, plaza chunks, and trimmed PDF chunks
+  for (const uid of [ALICE_UID, BOB_UID]) {
+    const db = testEnv.authenticatedContext(uid).firestore();
+    await assertSucceeds(
+      db.collection("convocatorias_publicas").orderBy("fechaAdjudicacion", "desc").get()
+    );
+    await assertSucceeds(db.collection("convocatorias_publicas").doc(CONV_DOC_ID).get());
+    await assertSucceeds(
+      db.collection("convocatorias_publicas").doc(CONV_DOC_ID).collection("chunks").orderBy("chunkIndex", "asc").get()
+    );
+    await assertSucceeds(
+      db.collection("convocatorias_publicas").doc(CONV_DOC_ID).collection("pdf_chunks").orderBy("chunkIndex", "asc").get()
+    );
+
+    // Client writes must ALL fail
+    await assertFails(
+      db.collection("convocatorias_publicas").doc("conv_client_write").set(validConvPayload(uid, now))
+    );
+    await assertFails(
+      db.collection("convocatorias_publicas").doc(CONV_DOC_ID).update({ titulo: "Tampered" })
+    );
+    await assertFails(
+      db.collection("convocatorias_publicas").doc(CONV_DOC_ID).delete()
+    );
+    await assertFails(
+      db.collection("convocatorias_publicas").doc(CONV_DOC_ID).collection("chunks").doc("chunk_1").set(validChunkPayload(uid, now))
+    );
+    await assertFails(
+      db.collection("convocatorias_publicas").doc(CONV_DOC_ID).collection("pdf_chunks").doc("chunk_1").set({
+        userId: uid,
+        convSha256: SAMPLE_SHA,
+        chunkIndex: 1,
+        dataBase64: "AAAA",
+        rawByteLength: 3,
+        createdAt: now,
+        updatedAt: now,
+      })
+    );
+  }
+});
+

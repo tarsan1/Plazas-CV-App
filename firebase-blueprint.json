@@ -109,6 +109,26 @@
           "type": "string",
           "description": "Optional SHA-256 or document id if this PDF duplicates another record."
         },
+        "hasTrimmedPdf": {
+          "type": "boolean",
+          "description": "True when the pre-trimmed 4-specialty PDF is stored in pdf_chunks."
+        },
+        "trimmedPdfChunkCount": {
+          "type": "integer",
+          "description": "Number of base64 chunks in pdf_chunks subcollection."
+        },
+        "trimmedPdfSizeBytes": {
+          "type": "integer",
+          "description": "Total raw byte size of the pre-trimmed 4-specialty PDF."
+        },
+        "trimmedPdfPageCount": {
+          "type": "integer",
+          "description": "Number of pages in the pre-trimmed 4-specialty PDF."
+        },
+        "aiModelUsed": {
+          "type": "string",
+          "description": "Gemini model used server-side to analyze this document."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -174,6 +194,52 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ConvocatoriaPdfChunkDoc": {
+      "title": "ConvocatoriaPdfChunkDoc",
+      "description": "Base64-encoded slice of a pre-trimmed 4-specialty PDF stored permanently in Firestore (under 600 KB base64 per document).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Writer identifier (gva_admin_sync)."
+        },
+        "convSha256": {
+          "type": "string",
+          "description": "SHA-256 linking back to the parent ConvocatoriaCloudDoc."
+        },
+        "chunkIndex": {
+          "type": "integer",
+          "description": "Zero-based ordered slice index."
+        },
+        "dataBase64": {
+          "type": "string",
+          "description": "Base64-encoded binary slice of the pre-trimmed PDF."
+        },
+        "rawByteLength": {
+          "type": "integer",
+          "description": "Raw byte length of this slice before base64 encoding."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp."
+        }
+      },
+      "required": [
+        "userId",
+        "convSha256",
+        "chunkIndex",
+        "dataBase64",
+        "rawByteLength",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -188,6 +254,24 @@
         "$ref": "#/entities/ConvocatoriaChunkDoc"
       },
       "description": "Per-user batched plaza chunks for each backed-up convocatoria."
+    },
+    "/convocatorias_publicas/{convocatoriaId}": {
+      "schema": {
+        "$ref": "#/entities/ConvocatoriaCloudDoc"
+      },
+      "description": "Shared read-only historical and weekly GVA convocatoria metadata for all authenticated Google users."
+    },
+    "/convocatorias_publicas/{convocatoriaId}/chunks/{chunkId}": {
+      "schema": {
+        "$ref": "#/entities/ConvocatoriaChunkDoc"
+      },
+      "description": "Shared read-only extracted plaza chunks (4 Maestros specialties)."
+    },
+    "/convocatorias_publicas/{convocatoriaId}/pdf_chunks/{chunkId}": {
+      "schema": {
+        "$ref": "#/entities/ConvocatoriaPdfChunkDoc"
+      },
+      "description": "Shared read-only pre-trimmed 4-specialty PDF binary slices."
     }
   }
 }

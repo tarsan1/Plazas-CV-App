@@ -221,6 +221,9 @@ class MainActivity : ComponentActivity() {
                         vm.setUploadParsedCallback { parsed ->
                             cloudVm.uploadParsedConvocatoria(parsed)
                         }
+                        vm.setFetchTrimmedPdfCallback { sha, docId ->
+                            cloudVm.downloadTrimmedPdf(sha, docId)
+                        }
                         onDispose {
                             uploadCloudAction = null
                             restoreCloudAction = null
@@ -228,6 +231,7 @@ class MainActivity : ComponentActivity() {
                             cloudStateSnapshot = null
                             isCloudSyncing = false
                             vm.setUploadParsedCallback(null)
+                            vm.setFetchTrimmedPdfCallback(null)
                         }
                     }
 

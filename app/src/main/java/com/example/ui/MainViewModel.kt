@@ -156,6 +156,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var initialCloudSnapshotSeen = false
     private val knownResolucionShas = mutableSetOf<String>()
     private var uploadParsedToFirestore: (suspend (MemoryPdfParseResult.Parsed) -> Result<CloudUploadResult>)? = null
+    private var fetchTrimmedPdfFromCloud: (suspend (sha256: String, docIdHint: String?) -> Result<ByteArray>)? = null
 
     private val overlays = MutableStateFlow(LocalOverlays())
 
@@ -359,6 +360,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         callback: (suspend (MemoryPdfParseResult.Parsed) -> Result<CloudUploadResult>)?
     ) {
         uploadParsedToFirestore = callback
+    }
+
+    fun setFetchTrimmedPdfCallback(
+        callback: (suspend (sha256: String, docIdHint: String?) -> Result<ByteArray>)?
+    ) {
+        fetchTrimmedPdfFromCloud = callback
     }
 
     fun updateCloudLiveState(
@@ -1110,12 +1117,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
-            val hintPages = (snap.allPlazas + snap.adjudicatedPlazas)
-                .filter { it.plaza.convocatoriaId == conv.id && it.plaza.pdfPage >= 1 }
-                .map { it.plaza.pdfPage }
-                .distinct()
+            val existingCached = repo.getExistingTrimmedPdfFile(
+                fechaAdjudicacion = conv.fechaAdjudicacion,
+                sha256 = conv.pdfSha256,
+                explicitPath = conv.pdfLocalPath
+            )
+            val preTrimmedResult: TrimPdfOpenResult? = if (existingCached == null) {
+                val cloudDoc = overlays.value.cloudLiveHistory?.rawDocs
+                    ?.firstOrNull { it.sha256.equals(conv.pdfSha256, ignoreCase = true) }
+                val cloudFetcher = fetchTrimmedPdfFromCloud
+                if (cloudDoc != null &&
+                    cloudDoc.hasTrimmedPdf == true &&
+                    (cloudDoc.trimmedPdfChunkCount ?: 0) > 0 &&
+                    cloudFetcher != null
+                ) {
+                    val fetched = cloudFetcher(conv.pdfSha256, cloudDoc.id.ifBlank { null })
+                    fetched.getOrNull()?.let { bytes ->
+                        repo.savePreTrimmedPdfToCache(
+                            fechaAdjudicacion = conv.fechaAdjudicacion,
+                            sha256 = conv.pdfSha256,
+                            pdfBytes = bytes,
+                            fallbackPageCount = cloudDoc.trimmedPdfPageCount ?: conv.pdfPageCount.coerceAtLeast(1)
+                        )
+                    }
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
 
-            when (val res = repo.prepareTrimmedPdfForConvocatoria(conv, hintPages)) {
+            val finalResult: TrimPdfOpenResult = if (preTrimmedResult is TrimPdfOpenResult.Ready) {
+                preTrimmedResult
+            } else {
+                val hintPages = (snap.allPlazas + snap.adjudicatedPlazas)
+                    .filter { it.plaza.convocatoriaId == conv.id && it.plaza.pdfPage >= 1 }
+                    .map { it.plaza.pdfPage }
+                    .distinct()
+                repo.prepareTrimmedPdfForConvocatoria(conv, hintPages)
+            }
+
+            when (finalResult) {
                 is TrimPdfOpenResult.Ready -> {
                     val usage = repo.getStorageUsage()
                     val trimmedMap = repo.listCachedTrimmedPdfInfo()
@@ -1128,11 +1170,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 TrimmedPdfViewerState.Hidden
                             } else {
                                 TrimmedPdfViewerState.Ready(
-                                    file = res.file,
+                                    file = finalResult.file,
                                     titulo = conv.titulo,
-                                    savedPageCount = res.savedPageCount,
-                                    totalSourcePages = res.totalSourcePages,
-                                    fromCache = res.fromCache
+                                    savedPageCount = finalResult.savedPageCount,
+                                    totalSourcePages = finalResult.totalSourcePages,
+                                    fromCache = finalResult.fromCache
                                 )
                             }
                         )
@@ -1142,7 +1184,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     overlays.update { cur ->
                         cur.copy(
                             trimmedPdfViewerState = TrimmedPdfViewerState.Hidden,
-                            statusMessage = res.message
+                            statusMessage = finalResult.message
                         )
                     }
                 }

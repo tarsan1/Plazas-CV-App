@@ -18,6 +18,11 @@ on:
         required: false
         default: false
         type: boolean
+      gemini_model:
+        description: 'Modelo Gemini principal gratuito (fallback automático a gemini-3.5-flash-lite)'
+        required: false
+        default: 'gemini-4-hydrogen'
+        type: string
 
 permissions:
   contents: read
@@ -39,10 +44,10 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Instalar dependencias (firebase-admin y pdfminer.six)
+      - name: Instalar dependencias (firebase-admin, pdfminer.six y pypdf)
         run: |
           python3 -m pip install --quiet --upgrade pip
-          python3 -m pip install --quiet firebase-admin pdfminer.six
+          python3 -m pip install --quiet firebase-admin pdfminer.six pypdf
 
       - name: Descargar oferta provisional y resolución Maestros GVA (4 esp.) a Firestore
         id: sync
@@ -52,6 +57,8 @@ jobs:
           FIREBASE_TARGET_EMAIL: ${{ secrets.FIREBASE_TARGET_EMAIL }}
           FIRESTORE_DATABASE_ID: ${{ vars.FIRESTORE_DATABASE_ID || 'ai-studio-android-7a682c60-c9bc-4a06-9529-50549b6416c9' }}
           FIRESTORE_TARGET_COLLECTION: ${{ vars.FIRESTORE_TARGET_COLLECTION || 'convocatorias_publicas' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ inputs.gemini_model || 'gemini-4-hydrogen' }}
           GVA_PDF_URL: ${{ inputs.pdf_url }}
           FORCE_DOWNLOAD: ${{ inputs.force_download }}
         run: python3 .github/scripts/sync_gva_to_firestore.py

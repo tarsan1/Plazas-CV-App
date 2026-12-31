@@ -18,10 +18,12 @@ from __future__ import annotations
 import base64
 import datetime
 import hashlib
+import io
 import json
 import os
 import re
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
@@ -33,6 +35,10 @@ RESOLUCION_URL = "https://ceice.gva.es/es/web/rrhh-educacion/resolucion"
 DEFAULT_DATABASE_ID = "ai-studio-android-7a682c60-c9bc-4a06-9529-50549b6416c9"
 DEFAULT_PUBLIC_COLLECTION = "convocatorias_publicas"
 MAX_PLAZAS_PER_CHUNK = 150
+MAX_PDF_RAW_BYTES_PER_CHUNK = 450_000  # ~600 KB base64, safely under Firestore 1 MB limit
+MAX_TRIMMED_PDF_BYTES = 12 * 1024 * 1024
+DEFAULT_PRIMARY_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
 TMP_PDF = "/tmp/gva_admin_current.pdf"
 UA = "PlazasDocentesCV-AdminSync/1.0 (GitHub Actions)"
 DNI_NIE_RE = re.compile(r"\b[XYZxyz]?\d{7,8}[A-Za-z]\b|\b[A-Za-z]\d{7}[A-Za-z0-9]\b")
@@ -197,18 +203,27 @@ def resolve_target_destinations(
 ) -> list[tuple[Any, str, str]]:
     """
     Returns [(collection_ref, owner_uid, dest_label), ...].
-    When FIREBASE_TARGET_UID is omitted, automatically discovers UID(s) from
-    FIREBASE_TARGET_EMAIL, Firebase Auth, or existing Firestore users/ documents
-    so GitHub Actions populates users/<uid>/convocatorias without manual UID lookup.
+    By default, writes exclusively to the shared read-only collection
+    (`convocatorias_publicas`) so EVERY Google-authenticated user gets the entire
+    history and weekly updates immediately with zero duplication or on-device import.
+    Optional legacy per-user copies can be enabled with WRITE_USER_COPIES=true.
     """
+    col_name = (public_collection or DEFAULT_PUBLIC_COLLECTION).strip()
+    destinations: list[tuple[Any, str, str]] = [
+        (db.collection(col_name), "gva_admin_sync", col_name)
+    ]
+
+    write_user_copies = os.environ.get("WRITE_USER_COPIES", "false").strip().lower() == "true"
+    if not write_user_copies:
+        print(f"Destino compartido activo: '{col_name}' (lectura para todos los usuarios con Google).")
+        return destinations
+
     explicit_uids = [u.strip() for u in raw_uid.split(",") if u.strip()]
     if explicit_uids:
-        return [
-            (db.collection("users").document(u).collection("convocatorias"), u, f"users/{u}/convocatorias")
-            for u in dict.fromkeys(explicit_uids)
-        ]
+        for u in dict.fromkeys(explicit_uids):
+            destinations.append((db.collection("users").document(u).collection("convocatorias"), u, f"users/{u}/convocatorias"))
+        return destinations
 
-    discovered_uids: list[str] = []
     if raw_email.strip():
         try:
             from firebase_admin import auth as admin_auth
@@ -216,41 +231,12 @@ def resolve_target_destinations(
             for em in [e.strip() for e in raw_email.split(",") if e.strip()]:
                 user_rec = admin_auth.get_user_by_email(em)
                 if user_rec.uid:
-                    discovered_uids.append(user_rec.uid)
+                    destinations.append(
+                        (db.collection("users").document(user_rec.uid).collection("convocatorias"), user_rec.uid, f"users/{user_rec.uid}/convocatorias")
+                    )
         except Exception as exc:
             print(f"::warning::No se pudo resolver FIREBASE_TARGET_EMAIL ({raw_email}): {exc}")
-
-    if not discovered_uids:
-        try:
-            from firebase_admin import auth as admin_auth
-
-            page = admin_auth.list_users(max_results=20)
-            for u in page.users:
-                if u.uid:
-                    discovered_uids.append(u.uid)
-        except Exception as exc:
-            print(f"::warning::No se pudieron listar usuarios de Firebase Auth: {exc}")
-
-        try:
-            for doc_ref in db.collection("users").list_documents():
-                if doc_ref.id and doc_ref.id != "gva_admin_sync":
-                    discovered_uids.append(doc_ref.id)
-        except Exception as exc:
-            print(f"::warning::No se pudieron listar documentos de users/: {exc}")
-
-    unique_uids = list(dict.fromkeys(discovered_uids))[:10]
-    if unique_uids:
-        print(f"UID(s) detectados automáticamente desde Firebase: {', '.join(unique_uids)}")
-        return [
-            (db.collection("users").document(u).collection("convocatorias"), u, f"users/{u}/convocatorias")
-            for u in unique_uids
-        ]
-
-    print(
-        f"::warning::No se encontró ningún UID en Firebase Auth ni en users/; "
-        f"se usará la colección pública '{public_collection}'."
-    )
-    return [(db.collection(public_collection), "gva_admin_sync", public_collection)]
+    return destinations
 
 
 def discover_official_pdf() -> tuple[str, str, str] | None:
@@ -1024,6 +1010,229 @@ def extract_resolucion_maestros(pdf_path: str, pdf_url: str) -> dict[str, Any]:
     }
 
 
+def _strip_json_fences(raw: str) -> str:
+    txt = (raw or "").strip()
+    if txt.startswith("```"):
+        txt = re.sub(r"^```(?:json)?\s*", "", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\s*```$", "", txt)
+    return txt.strip()
+
+
+def _thinking_config_for_model(model_name: str) -> dict[str, str]:
+    low = (model_name or "").lower()
+    if "hydrogen" in low:
+        # gemini-4-hydrogen rejects MINIMAL with HTTP 400; LOW balances intelligence and speed.
+        return {"thinkingLevel": "LOW"}
+    return {"thinkingLevel": "MINIMAL"}
+
+
+def call_gemini_smart(
+    prompt: str,
+    api_key: str,
+    primary_model: str = DEFAULT_PRIMARY_GEMINI_MODEL,
+    fallback_model: str = DEFAULT_FALLBACK_GEMINI_MODEL,
+    max_output_tokens: int = 8192,
+) -> tuple[dict[str, Any] | None, str]:
+    """
+    Calls the most capable free Gemini model (`gemini-4-hydrogen`, thinkingLevel=LOW)
+    with automatic failover to `gemini-3.5-flash-lite` (thinkingLevel=MINIMAL) on
+    transient errors (429/503/504/timeout).
+    """
+    if not api_key:
+        return None, ""
+
+    candidates: list[str] = []
+    for m in (primary_model.strip() or DEFAULT_PRIMARY_GEMINI_MODEL, fallback_model):
+        if m and m not in candidates:
+            candidates.append(m)
+
+    for idx, model_name in enumerate(candidates):
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "maxOutputTokens": max_output_tokens,
+                "thinkingConfig": _thinking_config_for_model(model_name),
+            },
+        }
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=50 if idx == 0 else 45) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            parts = body.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            raw_text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+            if not raw_text:
+                raise ValueError("Respuesta vacía de Gemini.")
+            parsed = json.loads(_strip_json_fences(raw_text))
+            if isinstance(parsed, dict):
+                return parsed, model_name
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="ignore")[:200]
+            except Exception:
+                pass
+            print(f"::warning::Gemini ({model_name}) HTTP {exc.code}: {detail}")
+            if exc.code in (400, 401, 403) and idx == 0 and "hydrogen" not in model_name.lower():
+                break
+        except Exception as exc:
+            print(f"::warning::Gemini ({model_name}) falló: {exc}")
+    return None, ""
+
+
+def trim_pdf_to_pages(src_pdf_path: str, pages_1based: list[int]) -> tuple[bytes, int]:
+    """
+    Extracts ONLY the 1-based pages containing matching 4-specialty rows (120, 121, 128, 153)
+    into a compact PDF in memory using pypdf.
+    """
+    clean_pages = sorted({int(p) for p in pages_1based if int(p) >= 1})
+    if not clean_pages:
+        return b"", 0
+    try:
+        from pypdf import PdfReader, PdfWriter
+
+        reader = PdfReader(src_pdf_path)
+        total_pages = len(reader.pages)
+        writer = PdfWriter()
+        added = 0
+        for p in clean_pages:
+            idx = p - 1
+            if 0 <= idx < total_pages:
+                writer.add_page(reader.pages[idx])
+                added += 1
+        if added == 0:
+            return b"", 0
+        buf = io.BytesIO()
+        writer.write(buf)
+        pdf_bytes = buf.getvalue()
+        if not pdf_bytes.startswith(b"%PDF"):
+            return b"", 0
+        return pdf_bytes, added
+    except Exception as exc:
+        print(f"::warning::No se pudo recortar el PDF ({src_pdf_path}): {exc}")
+        return b"", 0
+
+
+def upload_trimmed_pdf_chunks(
+    doc_ref: Any,
+    owner_uid: str,
+    sha256: str,
+    trimmed_bytes: bytes,
+    saved_page_count: int,
+) -> int:
+    """
+    Stores a pre-trimmed 4-specialty PDF permanently inside Firestore
+    (`{doc}/pdf_chunks/chunk_{i}`) as base64 slices safely under the 1 MB doc limit.
+    """
+    from google.cloud import firestore
+
+    if not trimmed_bytes or not trimmed_bytes.startswith(b"%PDF"):
+        return 0
+    if len(trimmed_bytes) > MAX_TRIMMED_PDF_BYTES:
+        print(
+            f"::warning::PDF recortado demasiado grande ({len(trimmed_bytes)} bytes) para {doc_ref.id}; se omite subida binaria."
+        )
+        return 0
+
+    slices = [
+        trimmed_bytes[i:i + MAX_PDF_RAW_BYTES_PER_CHUNK]
+        for i in range(0, len(trimmed_bytes), MAX_PDF_RAW_BYTES_PER_CHUNK)
+    ]
+    pdf_col = doc_ref.collection("pdf_chunks")
+    for idx, raw_slice in enumerate(slices):
+        b64 = base64.b64encode(raw_slice).decode("ascii")
+        pdf_col.document(f"chunk_{idx}").set({
+            "userId": owner_uid,
+            "convSha256": sha256,
+            "chunkIndex": idx,
+            "dataBase64": b64,
+            "rawByteLength": len(raw_slice),
+            "createdAt": firestore.SERVER_TIMESTAMP,
+            "updatedAt": firestore.SERVER_TIMESTAMP,
+        })
+
+    # Clean up any stale extra chunks from a previous larger version
+    try:
+        for old_snap in pdf_col.stream():
+            m = re.match(r"^chunk_(\d+)$", old_snap.id)
+            if m and int(m.group(1)) >= len(slices):
+                old_snap.reference.delete()
+    except Exception:
+        pass
+
+    doc_ref.update({
+        "hasTrimmedPdf": True,
+        "trimmedPdfChunkCount": len(slices),
+        "trimmedPdfSizeBytes": len(trimmed_bytes),
+        "trimmedPdfPageCount": int(saved_page_count),
+        "updatedAt": firestore.SERVER_TIMESTAMP,
+    })
+    print(
+        f"PDF recortado (4 esp.) guardado en {doc_ref.id}/pdf_chunks: "
+        f"{len(trimmed_bytes) // 1024} KB, {saved_page_count} págs, {len(slices)} trozos."
+    )
+    return len(slices)
+
+
+def enrich_weekly_with_gemini(
+    file_name: str,
+    pdf_url: str,
+    extracted: dict[str, Any],
+    api_key: str,
+    primary_model: str,
+) -> tuple[dict[str, Any] | None, str]:
+    if not api_key:
+        return None, ""
+    plazas = extracted.get("plazas") or []
+    by_spec: dict[str, int] = {}
+    by_prov: dict[str, int] = {}
+    by_tipo: dict[str, int] = {}
+    for p in plazas:
+        sg = str(p.get("especialidadGrupo") or "")
+        pv = str(p.get("provincia") or "Sin prov.")
+        tp = str(p.get("tipoPlaza") or "SIN ESPECIFICAR")
+        by_spec[sg] = by_spec.get(sg, 0) + 1
+        by_prov[pv] = by_prov.get(pv, 0) + 1
+        by_tipo[tp] = by_tipo.get(tp, 0) + 1
+
+    stats = {
+        "fileName": file_name,
+        "url": pdf_url,
+        "titulo": extracted.get("titulo"),
+        "fechaAdjudicacion": extracted.get("fechaAdjudicacion"),
+        "tipoDocumento": extracted.get("tipoDocumento"),
+        "caracter": extracted.get("caracter"),
+        "totalRowsInPdf": extracted.get("totalRowsInPdf"),
+        "matchingRowsExtracted": len(plazas),
+        "porEspecialidad": by_spec,
+        "porProvincia": by_prov,
+        "porTipo": by_tipo,
+    }
+    prompt = (
+        "Eres el analista servidor de la app 'Plazas Docentes CV' (Comunitat Valenciana, Cuerpo de Maestros: "
+        "120 Infantil, 121 Inglés, 128 Primaria, 153 FPA). "
+        "Analiza estas estadísticas YA ANONIMIZADAS (sin nombres ni DNI) de un nuevo documento oficial GVA y "
+        "devuelve SOLO un JSON válido con las claves: "
+        "resumen (2 frases claras y humanas en español de España resumiendo lo más relevante para un docente), "
+        "notaValidacion (observación breve de control de calidad o vacío si todo es coherente). "
+        "No inventes cifras.\n\nESTADISTICAS:\n"
+        + json.dumps(stats, ensure_ascii=False)
+    )
+    return call_gemini_smart(
+        prompt=prompt,
+        api_key=api_key,
+        primary_model=primary_model,
+        fallback_model=DEFAULT_FALLBACK_GEMINI_MODEL,
+        max_output_tokens=1024,
+    )
+
+
 def write_convocatoria_to_firestore(
     db: Any,
     collection_ref: Any,
@@ -1034,6 +1243,10 @@ def write_convocatoria_to_firestore(
     etag: str,
     last_mod: str,
     extracted: dict[str, Any],
+    trimmed_pdf_bytes: bytes = b"",
+    trimmed_pdf_pages: int = 0,
+    ai_meta: dict[str, Any] | None = None,
+    ai_model_used: str = "",
 ) -> tuple[bool, int, int]:
     from google.cloud import firestore
 
@@ -1049,8 +1262,20 @@ def write_convocatoria_to_firestore(
 
     if existing_snap.exists:
         data = existing_snap.to_dict() or {}
-        if data.get("sha256") == sha256 and data.get("chunkCount") == len(chunks):
-            print(f"Convocatoria {doc_id} ({tipo_doc}) ya existe completa en Firestore ({len(plazas)} plazas). 0 escrituras extra.")
+        has_rows = data.get("sha256") == sha256 and data.get("chunkCount") == len(chunks)
+        has_pdf = bool(data.get("hasTrimmedPdf"))
+        if has_rows:
+            if not has_pdf and trimmed_pdf_bytes:
+                upload_trimmed_pdf_chunks(doc_ref, owner_uid, sha256, trimmed_pdf_bytes, trimmed_pdf_pages)
+            if ai_meta and not data.get("aiAnalyzed"):
+                doc_ref.update({
+                    "aiAnalyzed": True,
+                    "aiSummary": strip_pii(str(ai_meta.get("resumen") or ""))[:600],
+                    "notaValidacion": strip_pii(str(ai_meta.get("notaValidacion") or ""))[:400],
+                    "aiModelUsed": ai_model_used[:64],
+                    "updatedAt": firestore.SERVER_TIMESTAMP,
+                })
+            print(f"Convocatoria {doc_id} ({tipo_doc}) ya existe completa en Firestore ({len(plazas)} plazas).")
             return False, 0, len(plazas)
 
     # Calcular versionNumber para la misma fecha + tipoDocumento + caracter (sin mezclar provisional y definitivo)
@@ -1090,6 +1315,14 @@ def write_convocatoria_to_firestore(
         "caracter": caracter[:32],
         "cuerpoDocente": cuerpo_doc[:128],
         "esDificilCobertura": False,
+        "aiAnalyzed": bool(ai_meta is not None),
+        "aiSummary": strip_pii(str((ai_meta or {}).get("resumen") or ""))[:600],
+        "notaValidacion": strip_pii(str((ai_meta or {}).get("notaValidacion") or ""))[:400],
+        "aiModelUsed": ai_model_used[:64],
+        "hasTrimmedPdf": False,
+        "trimmedPdfChunkCount": 0,
+        "trimmedPdfSizeBytes": 0,
+        "trimmedPdfPageCount": 0,
         "totalRowsInPdf": int(extracted["totalRowsInPdf"]),
         "matchingRowsExtracted": len(plazas),
         "chunkCount": 0,
@@ -1120,9 +1353,13 @@ def write_convocatoria_to_firestore(
             "updatedAt": firestore.SERVER_TIMESTAMP,
         })
 
+    if trimmed_pdf_bytes:
+        upload_trimmed_pdf_chunks(doc_ref, owner_uid, sha256, trimmed_pdf_bytes, trimmed_pdf_pages)
+
     print(
         f"Escrita convocatoria {doc_id} ({tipo_doc}/{caracter}) en Firestore: {len(plazas)} plazas de las 4 especialidades "
-        f"({len(chunks)} lotes, versión v{version_number}, {extracted['usefulPages']}/{extracted['totalPagesInPdf']} págs útiles)."
+        f"({len(chunks)} lotes, versión v{version_number}, {extracted['usefulPages']}/{extracted['totalPagesInPdf']} págs útiles"
+        f"{', IA: ' + ai_model_used if ai_model_used else ''})."
     )
     return True, len(chunks), len(plazas)
 
@@ -1137,6 +1374,8 @@ def process_single_pdf_target(
     is_resolucion: bool,
     force_download: bool,
     skip_url_cache: bool,
+    gemini_api_key: str = "",
+    gemini_model: str = DEFAULT_PRIMARY_GEMINI_MODEL,
 ) -> tuple[bool, int, int, str]:
     etag, last_mod, _ = head_check(pdf_url)
 
@@ -1147,8 +1386,9 @@ def process_single_pdf_target(
                 edata = existing_by_url[0].to_dict() or {}
                 same_etag = bool(etag) and edata.get("etag") == etag
                 same_lm = bool(last_mod) and edata.get("lastModifiedHeader") == last_mod
-                if same_etag or same_lm or (not etag and not last_mod):
-                    print(f"PDF ya sincronizado en {dest_label} ({file_name}). Sin descarga ni escrituras.")
+                has_pdf = bool(edata.get("hasTrimmedPdf"))
+                if has_pdf and (same_etag or same_lm or (not etag and not last_mod)):
+                    print(f"PDF ya sincronizado y recortado en {dest_label} ({file_name}). Sin descarga ni escrituras.")
                     return False, 0, int(edata.get("matchingRowsExtracted") or 0), file_name
         except Exception as e:
             print(f"Aviso en comprobación previa por URL ({file_name}): {e}")
@@ -1165,14 +1405,26 @@ def process_single_pdf_target(
     with open(TMP_PDF, "wb") as f:
         f.write(data)
 
+    trimmed_bytes = b""
+    trimmed_pages = 0
     try:
         if is_resolucion:
             extracted = extract_resolucion_maestros(TMP_PDF, pdf_url)
         else:
             extracted = extract_filtered_plazas(TMP_PDF, pdf_url)
+        target_pages = sorted({int(p.get("pdfPage") or 0) for p in extracted.get("plazas", []) if int(p.get("pdfPage") or 0) >= 1})
+        trimmed_bytes, trimmed_pages = trim_pdf_to_pages(TMP_PDF, target_pages)
     finally:
         if os.path.exists(TMP_PDF):
             os.remove(TMP_PDF)
+
+    ai_meta, ai_model_used = enrich_weekly_with_gemini(
+        file_name=file_name,
+        pdf_url=pdf_url,
+        extracted=extracted,
+        api_key=gemini_api_key,
+        primary_model=gemini_model,
+    )
 
     wrote, chunk_count, plaza_count = write_convocatoria_to_firestore(
         db=db,
@@ -1184,6 +1436,10 @@ def process_single_pdf_target(
         etag=etag,
         last_mod=last_mod,
         extracted=extracted,
+        trimmed_pdf_bytes=trimmed_bytes,
+        trimmed_pdf_pages=trimmed_pages,
+        ai_meta=ai_meta,
+        ai_model_used=ai_model_used,
     )
     return wrote, chunk_count, plaza_count, file_name
 
@@ -1205,6 +1461,8 @@ def main() -> int:
     target_uid = os.environ.get("FIREBASE_TARGET_UID", "").strip()
     target_email = os.environ.get("FIREBASE_TARGET_EMAIL", "").strip()
     target_col_name = os.environ.get("FIRESTORE_TARGET_COLLECTION", "").strip() or DEFAULT_PUBLIC_COLLECTION
+    gemini_api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    gemini_model = os.environ.get("GEMINI_MODEL", DEFAULT_PRIMARY_GEMINI_MODEL).strip() or DEFAULT_PRIMARY_GEMINI_MODEL
     manual_pdf_url = os.environ.get("GVA_PDF_URL", "").strip()
     force_download = os.environ.get("FORCE_DOWNLOAD", "").strip().lower() == "true"
     event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip().lower()
@@ -1281,6 +1539,8 @@ def main() -> int:
                 is_resolucion=is_resolucion,
                 force_download=force_download,
                 skip_url_cache=bool(manual_pdf_url),
+                gemini_api_key=gemini_api_key,
+                gemini_model=gemini_model,
             )
             if wrote:
                 any_wrote = True

@@ -40,6 +40,11 @@ data class ConvocatoriaCloudDoc(
     val aiSummary: String? = null,
     val notaValidacion: String? = null,
     val duplicadoDe: String? = null,
+    val hasTrimmedPdf: Boolean? = null,
+    val trimmedPdfChunkCount: Int? = null,
+    val trimmedPdfSizeBytes: Long? = null,
+    val trimmedPdfPageCount: Int? = null,
+    val aiModelUsed: String? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -73,6 +78,11 @@ data class ConvocatoriaCloudDoc(
             "aiSummary" to aiSummary?.take(600)?.takeIf { it.isNotBlank() },
             "notaValidacion" to notaValidacion?.take(400)?.takeIf { it.isNotBlank() },
             "duplicadoDe" to duplicadoDe?.take(128)?.takeIf { it.isNotBlank() },
+            "hasTrimmedPdf" to hasTrimmedPdf,
+            "trimmedPdfChunkCount" to trimmedPdfChunkCount,
+            "trimmedPdfSizeBytes" to trimmedPdfSizeBytes,
+            "trimmedPdfPageCount" to trimmedPdfPageCount,
+            "aiModelUsed" to aiModelUsed?.take(64)?.takeIf { it.isNotBlank() },
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp()
         )

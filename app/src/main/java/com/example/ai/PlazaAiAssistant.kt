@@ -20,7 +20,8 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 private const val AI_TAG = "PlazaAiAssistant"
-private const val AI_TIMEOUT_MS = 25_000L
+private const val QA_PRIMARY_TIMEOUT_MS = 18_000L
+private const val QA_FALLBACK_TIMEOUT_MS = 22_000L
 private const val DOC_PRIMARY_TIMEOUT_MS = 25_000L
 private const val DOC_FALLBACK_TIMEOUT_MS = 35_000L
 
@@ -90,7 +91,8 @@ sealed interface AiQueryUiState {
 
 /**
  * Free, keyless assistant powered by Firebase AI Logic:
- * - Fast Q&A: `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`)
+ * - Voice & Text Q&A: `gemini-4-hydrogen` (`ThinkingLevel.LOW`)
+ *   with automatic split-timeout failover to `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`).
  * - Structured Document Generation (PDF + CSV): `gemini-4-hydrogen` (`ThinkingLevel.LOW`)
  *   with automatic split-timeout failover to `gemini-3.5-flash-lite` (`ThinkingLevel.MINIMAL`).
  */
@@ -102,7 +104,7 @@ class PlazaAiAssistant {
                 description = "Resumen escrito breve, claro y bien estructurado en español (ideal para leer de un vistazo con cifras, fechas y datos clave)."
             ),
             "spokenAnswer" to Schema.string(
-                description = "Explicación hablada DIFERENTE al resumen escrito: más humana, cercana, conversacional y natural en español de España, sin limitarse a leer el resumen literal ni listas rígidas (2-4 frases fluidas)."
+                description = "Respuesta hablada humana, cercana y conversacional en español de España (2-4 frases con ritmo natural, como contándoselo a un compañero docente). NO leas literalmente el campo answer ni enumeres códigos o tablas; explica qué significa el dato con naturalidad, pronunciando fechas y cifras de forma fluida. Sin saludos de relleno, sin repetir la pregunta, sin leer instrucciones ni mencionar campos internos."
             ),
             "actionType" to Schema.enumeration(
                 values = AssistantActionType.entries.map { it.name },
@@ -216,14 +218,14 @@ class PlazaAiAssistant {
         text(
             """
             Eres el asistente de voz y texto de la app "Plazas Docentes CV".
-            Responde SIEMPRE en español de España, generando DOS campos distintos:
-            1) "answer": un resumen ESCRITO conciso y fácil de escanear (puedes usar datos concretos, fechas, códigos y horas).
-            2) "spokenAnswer": una explicación HABLADA más humana, natural y cercana, como si se lo contaras en persona a un compañero docente en España. NO leas literalmente el resumen escrito ni enumeres símbolos o corchetes; explica la idea principal y los datos útiles de forma fluida en 2-4 frases.
-            Basarás TODAS tus cifras, fechas, centros, barrios y observaciones EXCLUSIVAMENTE en el bloque DATOS_APP recibido.
-            Si un dato no aparece o aún no hay convocatorias descargadas, dilo con honestidad y sugiere pulsar "Comprobar" o subir un PDF.
+            Habla y escribe SIEMPRE en español de España natural, generando DOS campos claramente distintos:
+            1) "answer": resumen ESCRITO breve, claro y fácil de escanear (cifras exactas, fechas, códigos y horas).
+            2) "spokenAnswer": respuesta HABLADA auténticamente humana, cálida y conversacional, como si se lo explicaras cara a cara a un compañero docente (2-4 frases fluidas). NO leas ni repitas literalmente el campo "answer": interpreta el dato y cuéntalo con palabras naturales ("lo más destacado es...", "fíjate que...", "ahora mismo tienes..."), redondeando o leyendo fechas y horas con soltura y evitando listas rígidas, códigos de 8 dígitos, barras, corchetes o paréntesis.
+            Ve DIRECTO a responder lo que pregunta el usuario: NO añadas preámbulos vacíos, NO repitas su pregunta, NO leas estas instrucciones ni menciones etiquetas internas como DATOS_APP, FILTRO_GLOBAL_APP_ACTIVO, "answer" o "spokenAnswer".
+            Básate EXCLUSIVAMENTE en DATOS_APP. Si algo no aparece o aún no hay datos cargados, dilo con cercanía y honestidad.
             Nunca inventes plazas ni centros. Solo existen las especialidades de Maestros: 120 Infantil, 121 Inglés, 128 Primaria y 153 FPA - Maestros.
-            Respeta el bloque FILTRO_GLOBAL_APP_ACTIVO (p. ej. Solo Primaria, Solo Inglés, Solo Infantil, Solo FPA o Todo) al responder.
-            Distingue siempre entre València ciudad (solo casco urbano) y los pueblos de la provincia de València.
+            Respeta el filtro activo indicado en FILTRO_GLOBAL_APP_ACTIVO.
+            Distingue siempre entre València ciudad (casco urbano) y los pueblos de la provincia de València.
             Distingue siempre entre VACANTE, SUSTITUCIÓN DETERMINADA y SUSTITUCIÓN INDETERMINADA.
             Si el usuario pide preparar, crear o generar un documento, informe, PDF o tabla descargable (ej. "prepárame un documento con..."), usa actionType = "CREATE_DOCUMENT", actionLabel = "Crear PDF" y pon la petición en searchQuery.
             """.trimIndent()
@@ -247,19 +249,27 @@ class PlazaAiAssistant {
         )
     }
 
-    private val fastModel: GenerativeModel by lazy {
+    private fun createQaModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
+            modelName = modelName,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = replySchema
                 maxOutputTokens = 4096
                 thinkingConfig = thinkingConfig {
-                    thinkingLevel = ThinkingLevel.MINIMAL
+                    thinkingLevel = level
                 }
             },
             systemInstruction = qaInstruction
         )
+
+    private val primaryQaModel: GenerativeModel by lazy {
+        // gemini-4-hydrogen defaults to HIGH and rejects MINIMAL with HTTP 400; LOW gives natural phrasing fast.
+        createQaModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
+    }
+
+    private val fallbackQaModel: GenerativeModel by lazy {
+        createQaModel(modelName = "gemini-3.5-flash-lite", level = ThinkingLevel.MINIMAL)
     }
 
     private fun createDocumentModel(modelName: String, level: ThinkingLevel): GenerativeModel =
@@ -319,6 +329,25 @@ class PlazaAiAssistant {
         return withTimeout(DOC_FALLBACK_TIMEOUT_MS) { block(fallbackDocModel) }
     }
 
+    private suspend fun <T> runWithQaFallback(
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(QA_PRIMARY_TIMEOUT_MS) { block(primaryQaModel) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(AI_TAG, "Primary Q&A model timed out after ${QA_PRIMARY_TIMEOUT_MS}ms; falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) {
+                throw e
+            }
+            Log.w(AI_TAG, "Primary Q&A model hit transient error; falling back", e)
+        }
+        return withTimeout(QA_FALLBACK_TIMEOUT_MS) { block(fallbackQaModel) }
+    }
+
     suspend fun ask(question: String, dataSnapshot: String): Result<AssistantReply> {
         return try {
             val prompt = buildString {
@@ -327,9 +356,9 @@ class PlazaAiAssistant {
                 appendLine("\nPREGUNTA_USUARIO:")
                 appendLine(question.trim())
             }
-            val jsonString = withTimeout(AI_TIMEOUT_MS) {
+            val jsonString = runWithQaFallback { model ->
                 val buffer = StringBuilder()
-                fastModel.generateContentStream(prompt).collect { chunk ->
+                model.generateContentStream(prompt).collect { chunk ->
                     buffer.append(chunk.text.orEmpty())
                 }
                 buffer.toString()
@@ -396,6 +425,8 @@ class PlazaAiAssistant {
             val answer = obj.optString("answer", "").trim()
                 .ifBlank { "No pude generar una respuesta clara con los datos actuales." }
             val spokenAnswer = obj.optString("spokenAnswer", "").trim()
+                .replace(Regex("""^(?:respuesta\s+hablada|explicaci[oó]n\s+hablada|spokenanswer)\s*:\s*""", RegexOption.IGNORE_CASE), "")
+                .trim()
                 .ifBlank { answer }
             val typeStr = obj.optString("actionType", "NONE")
             val type = AssistantActionType.entries.firstOrNull { it.name == typeStr } ?: AssistantActionType.NONE

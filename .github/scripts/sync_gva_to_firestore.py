@@ -1027,18 +1027,24 @@ def _thinking_config_for_model(model_name: str) -> dict[str, str]:
     return {"thinkingLevel": "MINIMAL"}
 
 
+_EXHAUSTED_DAILY_MODELS: set[str] = set()
+
+
 def call_gemini_smart(
     prompt: str,
     api_key: str,
     primary_model: str = DEFAULT_PRIMARY_GEMINI_MODEL,
     fallback_model: str = DEFAULT_FALLBACK_GEMINI_MODEL,
     max_output_tokens: int = 8192,
+    max_retries_per_model: int = 2,
 ) -> tuple[dict[str, Any] | None, str]:
     """
     Calls the smartest FREE Gemini model (`gemini-helium`, thinkingLevel=LOW)
-    with automatic failover to `gemini-4-hydrogen` (`LOW`) and `gemini-3.5-flash-lite` (`MINIMAL`)
-    on transient errors (429/503/504/timeout).
+    with retry/exponential backoff and automatic failover to `gemini-4-hydrogen` (`LOW`)
+    and `gemini-3.5-flash-lite` (`MINIMAL`) on transient errors (429/503/504/timeout).
     """
+    import time
+
     if not api_key:
         return None, ""
 
@@ -1052,6 +1058,8 @@ def call_gemini_smart(
             candidates.append(m)
 
     for idx, model_name in enumerate(candidates):
+        if model_name in _EXHAUSTED_DAILY_MODELS:
+            continue
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -1061,33 +1069,60 @@ def call_gemini_smart(
             },
         }
         endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=50 if idx == 0 else 45) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-            parts = body.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-            raw_text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-            if not raw_text:
-                raise ValueError("Respuesta vacía de Gemini.")
-            parsed = json.loads(_strip_json_fences(raw_text))
-            if isinstance(parsed, dict):
-                return parsed, model_name
-        except urllib.error.HTTPError as exc:
-            detail = ""
+        req_timeout = 65 if idx == 0 else (50 if idx == 1 else 40)
+
+        for attempt in range(1, max_retries_per_model + 1):
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
             try:
-                detail = exc.read().decode("utf-8", errors="ignore")[:200]
-            except Exception:
-                pass
-            print(f"::warning::Gemini ({model_name}) HTTP {exc.code}: {detail}")
-            if exc.code in (400, 401, 403) and idx == 0 and "hydrogen" not in model_name.lower() and "helium" not in model_name.lower():
+                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                parts = body.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                raw_text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                if not raw_text:
+                    raise ValueError("Respuesta vacía de Gemini.")
+                parsed = json.loads(_strip_json_fences(raw_text))
+                if isinstance(parsed, dict):
+                    return parsed, model_name
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                retry_after_s = 0.0
+                try:
+                    ra = exc.headers.get("Retry-After", "")
+                    if ra and ra.strip().isdigit():
+                        retry_after_s = float(ra.strip())
+                    detail = exc.read().decode("utf-8", errors="ignore")[:300]
+                except Exception:
+                    pass
+                detail_low = detail.lower()
+                is_daily_quota = exc.code == 429 and any(
+                    k in detail_low for k in ("perday", "per_day", "daily", "rpd")
+                )
+                if is_daily_quota:
+                    _EXHAUSTED_DAILY_MODELS.add(model_name)
+                    print(f"::warning::Gemini ({model_name}) alcanzó su cuota diaria gratuita (HTTP 429); se usará respaldo en el resto de esta ejecución.")
+                    break
+                if exc.code in (429, 500, 502, 503, 504) and attempt < max_retries_per_model:
+                    wait_s = min(25.0, retry_after_s if retry_after_s > 0 else (5.0 * attempt))
+                    print(f"Gemini ({model_name}) HTTP {exc.code} (intento {attempt}/{max_retries_per_model}); reintentando en {wait_s:.0f}s...")
+                    time.sleep(wait_s)
+                    continue
+                print(f"::warning::Gemini ({model_name}) HTTP {exc.code}: {detail[:180]}")
+                if exc.code in (400, 401, 403) and idx == 0 and "hydrogen" not in model_name.lower() and "helium" not in model_name.lower():
+                    return None, ""
                 break
-        except Exception as exc:
-            print(f"::warning::Gemini ({model_name}) falló: {exc}")
+            except Exception as exc:
+                if attempt < max_retries_per_model:
+                    wait_s = 4.0 * attempt
+                    print(f"Gemini ({model_name}) timeout/error (intento {attempt}/{max_retries_per_model}): {exc}; reintentando en {wait_s:.0f}s...")
+                    time.sleep(wait_s)
+                    continue
+                print(f"::warning::Gemini ({model_name}) falló: {exc}")
+                break
     return None, ""
 
 

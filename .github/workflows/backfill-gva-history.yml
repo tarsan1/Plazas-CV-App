@@ -13,6 +13,11 @@ on:
         required: false
         default: 'gemini-helium'
         type: string
+      upgrade_to_helium:
+        description: 'Re-analizar con gemini-helium los documentos que antes usaron otro modelo (flash-lite/hydrogen)'
+        required: false
+        default: false
+        type: boolean
       target_email:
         description: 'Email de Google opcional en Firebase (vacío = detectar usuarios automáticamente)'
         required: false
@@ -53,6 +58,7 @@ jobs:
           FIRESTORE_TARGET_COLLECTION: ${{ vars.FIRESTORE_TARGET_COLLECTION || 'convocatorias_publicas' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ inputs.gemini_model }}
+          UPGRADE_TO_HELIUM: ${{ inputs.upgrade_to_helium }}
           DISCOVER_STEPV: ${{ inputs.discover_stepv }}
           BACKFILL_REPORT_PATH: gva_backfill_report.json
         run: python3 .github/scripts/backfill_gva_history.py
